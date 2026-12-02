@@ -81,6 +81,11 @@ TITLE_SAME_RATIO = 0.9          # reworded title, enough on its own
 TITLE_RELATED_RATIO = 0.6       # enough together with one shared chapter timestamp
 TITLE_SUGGEST_RATIO = 0.7       # not enough on its own: reported for manual review
 SHARED_CHAPTERS_SAME = 2        # re-uploads with new parts appended keep the old chapter times
+# Thumbnail difference hash: THUMB_HASH_SIZE² bits. Measured on the real library, re-uploads of a
+# story differ by at most 17 bits and unrelated videos of a channel by 50 or more
+THUMB_HASH_SIZE = 16
+THUMB_SAME_DISTANCE = 20
+THUMB_MIN_DETAIL_BITS = 16      # flat images (blank placeholders) hash to almost all zeros or ones
 # A channel playlist with at most this many videos is taken as one story ("Manhwa Recap" with
 # every upload of the channel is not); bigger ones are not even downloaded
 MAX_STORY_PLAYLIST_ITEMS = 60
@@ -379,10 +384,12 @@ class SimilarPair:
     title_ratio: float      # 0 when the titles share too few words to be worth comparing
     shared_chapters: int    # chapter start times (after the intro) present in both descriptions
     numbers_differ: bool = False  # "Treinou 2000 Dias" vs "Treinou 3000 Dias": likely different stories
+    same_thumbnail: bool = False  # the two uploads use the same picture
 
     @property
     def same_story(self) -> bool:
-        return ((self.title_ratio >= TITLE_SAME_RATIO and not self.numbers_differ)
+        return (self.same_thumbnail
+                or (self.title_ratio >= TITLE_SAME_RATIO and not self.numbers_differ)
                 or self.shared_chapters >= SHARED_CHAPTERS_SAME
                 or (self.shared_chapters >= 1 and self.title_ratio >= TITLE_RELATED_RATIO))
 
@@ -394,9 +401,9 @@ class SimilarPair:
 def similar_pairs(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
                   overrides: dict, extra_patterns: List[str]) -> List[SimilarPair]:
     """
-    Pairs of videos of the same channel whose titles or chapter lists look alike. Channels
-    re-upload a story under a reworded title, usually with new parts appended, and nothing in
-    the description links the uploads. Every pair of a channel is compared.
+    Pairs of videos of the same channel whose titles, chapter lists or thumbnails look alike.
+    Channels re-upload a story under a reworded title, usually with new parts appended, and
+    nothing in the description links the uploads. Every pair of a channel is compared.
     """
     detached = set(overrides.get('detach') or [])
     by_channel: Dict[str, List[str]] = defaultdict(list)
@@ -410,6 +417,7 @@ def similar_pairs(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
     word_sets = {ytid: set(ws) for ytid, ws in words.items()}
     comparable = {ytid for ytid, ws in words.items() if len(''.join(ws)) >= MIN_TITLE_KEY_LEN}
     numbers = {ytid: {word for word in ws if any(c.isdigit() for c in word)} for ytid, ws in word_sets.items()}
+    thumbs = {ytid: int(video['thumb_hash'], 16) for ytid, video in videos.items() if video.get('thumb_hash')}
 
     pairs = []
     for members in by_channel.values():
@@ -421,7 +429,9 @@ def similar_pairs(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
                 common = len(word_sets[a] & word_sets[b])
                 if shared or common * 2 >= min(len(word_sets[a]), len(word_sets[b])):
                     ratio = difflib.SequenceMatcher(None, texts[a], texts[b], autojunk=False).ratio()
-            pair = SimilarPair(a, b, ratio, shared, numbers[a] != numbers[b])
+            same_thumbnail = (a in thumbs and b in thumbs
+                              and bin(thumbs[a] ^ thumbs[b]).count('1') <= THUMB_SAME_DISTANCE)
+            pair = SimilarPair(a, b, ratio, shared, numbers[a] != numbers[b], same_thumbnail)
             if pair.same_story or pair.worth_reviewing:
                 pairs.append(pair)
     return pairs
@@ -1165,6 +1175,53 @@ def make_youtube_metadata_fetcher(api_key: Optional[str], cache: Dict[str, Dict[
         return get_youtube_metadata(service_holder['service'], ytid, cache)
 
     return fetch
+
+
+def thumb_hash(path: str) -> Optional[str]:
+    """
+    Difference hash of an image as hex: one bit per pixel of a 16x16 grid, set when the pixel is
+    brighter than its right neighbour. Survives resizing, recompression and a small badge.
+    None when the file cannot be read or the picture is flat (nothing to compare).
+    """
+    from PIL import Image
+    size = THUMB_HASH_SIZE
+    try:
+        with Image.open(path) as image:
+            pixels = image.convert('L').resize((size + 1, size), Image.LANCZOS).tobytes()
+    except Exception as e:   # missing, truncated, unknown format
+        logging.debug(f"No thumbnail hash for {path}: {e}")
+        return None
+    bits = 0
+    for row in range(size):
+        offset = row * (size + 1)
+        for column in range(size):
+            bits = (bits << 1) | (pixels[offset + column] > pixels[offset + column + 1])
+    detail = bin(bits).count('1')
+    if not THUMB_MIN_DETAIL_BITS <= detail <= size * size - THUMB_MIN_DETAIL_BITS:
+        return None
+    return f"{bits:0{size * size // 4}x}"
+
+
+def add_thumb_hashes(entries: List[dict], cache: Dict[str, dict]) -> int:
+    """
+    Set 'thumb_hash' on each catalog entry from the image next to its video. cache
+    ({ytid: {size, mtime, hash}}, thumb_hashes.json) spares re-reading unchanged images; it is
+    updated in place. Returns how many images were read.
+    """
+    computed = 0
+    for entry in entries:
+        image = sidecar_image(entry.get('file') or '')
+        if not image:
+            entry['thumb_hash'] = None
+            continue
+        stat = os.stat(image)
+        cached = cache.get(entry['ytid']) or {}
+        if cached.get('size') != stat.st_size or cached.get('mtime') != stat.st_mtime:
+            cached = {'size': stat.st_size, 'mtime': stat.st_mtime, 'hash': thumb_hash(image)}
+            cache[entry['ytid']] = cached
+            computed += 1
+        entry['thumb_hash'] = cached['hash']
+    return computed
 
 
 class YouTubePlaylistApi:
@@ -2321,6 +2378,11 @@ def catalog_from_disk(config: dict) -> int:
     entries, skipped = build_disk_catalog(inbox_dir, target_root, fetch, archive_ids)
     if len(cache) != cached_before:
         save_json(cache_path, cache)
+    thumbs_path = os.path.join(state_dir, 'thumb_hashes.json')
+    thumb_cache = load_json(thumbs_path, {})
+    thumbs_read = add_thumb_hashes(entries, thumb_cache)
+    if thumbs_read:
+        save_json(thumbs_path, thumb_cache)
     path = os.path.join(state_dir, 'catalog.json')
     save_json(path, entries)
 
@@ -2334,6 +2396,7 @@ def catalog_from_disk(config: dict) -> int:
     print(f"   📡 Channels:               {len({e['channel'] for e in entries})}")
     print(f"   🌐 Metadata: YouTube {sources['youtube']} ({len(cache) - cached_before} API calls), "
           f".info.json {sources['info.json']}, filename only {sources['filename']}")
+    print(f"   🖼️  Thumbnails: {sum(1 for e in entries if e.get('thumb_hash'))} hashed ({thumbs_read} read now)")
     if not config.get('youtube_api_key'):
         print("   ⚠️  No YOUTUBE_API_KEY: only cached metadata and .info.json are used")
     update_playlists(config, [entry['ytid'] for entry in entries if entry.get('ytid')])
