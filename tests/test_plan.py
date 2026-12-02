@@ -547,3 +547,119 @@ def test_unnumbered_video_is_not_part_one_when_part_one_exists_or_it_is_newer():
     ]
     by_id = members_by_id(mo.build_plan(catalog))
     assert by_id['NEWUNNUMBER']['code'] == 'S01E03'
+
+
+# --------------------------------------------------------------------------- #
+# Series split by title variations (same channel)
+# --------------------------------------------------------------------------- #
+
+def shows_by_id(plan):
+    return {m['ytid']: m['show'] for s in plan['series'] for m in s['members']}
+
+
+@pytest.mark.parametrize("title,part,cleaned", [
+    ("Ele Voltou Para a TERRA Como UM DRUÍDA⁴ - Manhwa", (4, 4), "Ele Voltou Para a TERRA Como UM DRUÍDA"),
+    ("O Rei da MAGIA¹⁹ - Manhwa Recap", (19, 19), "O Rei da MAGIA"),
+    ("Volta Com O Poder Da RAINHA D GELO! - Manhwa", None, "Volta Com O Poder Da RAINHA D GELO!"),
+    ("O Melhor Manhwa De Todos Os Tempos VOLTOU (Completo!)", None, "O Melhor Manhwa De Todos Os Tempos VOLTOU"),
+])
+def test_superscript_parts_and_bare_manhwa_suffix(title, part, cleaned):
+    assert mo.parse_title_part(title) == part
+    assert mo.clean_title(title) == cleaned
+
+
+def test_superscript_numbered_titles_form_one_series():
+    base = "Após 25 ANOS CONGELADO o HERÓI Volta Com O Poder Da RAINHA D GELO"
+    catalog = [video('MATTZPART03', f"{base}³ - Manhwa", date='2026-01-17'),
+               video('MATTZPART04', f"{base}⁴ - Manhwa", date='2026-04-03'),
+               video('MATTZPARTXX', f"{base}! - Manhwa", date='2026-07-06'),
+               video('MATTZPART06', f"{base}⁶ - Manhwa", date='2026-09-24')]
+    plan = mo.build_plan(catalog)
+    assert len(plan['series']) == 1
+    assert {k: m['code'] for k, m in members_by_id(plan).items()} == {
+        'MATTZPART03': 'S01E03', 'MATTZPART04': 'S01E04', 'MATTZPARTXX': 'S01E05', 'MATTZPART06': 'S01E06'}
+
+
+def test_reworded_title_of_same_channel_joins_series():
+    catalog = [
+        video('JUBAOLDOLD1', "Ele renasce em um mundo de poderes de monstros e desperta como o Rei dos Monstros!!"),
+        video('JUBANEWNEW1', "Ele Renasceu em um MUNDO de Poderes de MONSTROS e Desperta como o REI dos MONSTROS!!"),
+        video('OTHERCHAN01', "Ele Renasceu em um MUNDO de Poderes de MONSTROS e Desperta como o REI dos MONSTROS!!",
+              channel='Other'),
+    ]
+    shows = shows_by_id(mo.build_plan(catalog))
+    assert shows['JUBAOLDOLD1'] == shows['JUBANEWNEW1'] != shows['OTHERCHAN01']
+
+
+def test_clickbait_titles_sharing_a_template_stay_apart():
+    catalog = [video('TRAIDOJOGAD', "O JOGADOR TOP #1  Foi TRAÍDO, Mas Ele Se Vingou de TODOS Eles!"),
+               video('TRAIDOPRINC', "O Príncipe Odiado Foi TRAÍDO, Mas Ele Se VINGOU De Todos Eles!")]
+    plan = mo.build_plan(catalog)
+    assert len(plan['series']) == 2
+    assert [(s['a'], s['b']) for s in plan['suggestions']] == [('TRAIDOJOGAD', 'TRAIDOPRINC')]
+
+
+def test_shared_chapter_timestamps_join_retitled_compilations():
+    old = "00:00 - Parte 1\n2:01:10 - Parte 2\n3:00:49 - Parte 3"
+    new = "00:00 - Intro\n2:01:10 - Parte 2\n3:00:49 - Parte 3\n4:30:00 - Parte 4"
+    catalog = [video('CHAPTEROLD1', "Ele ficou preso em outro mundo com o poder de matar os deuses", old),
+               video('CHAPTERNEW1', "Garoto cai sem querer em terra estranha e desafia tudo", new, date='2026-05-19'),
+               video('CHAPTEROTHR', "Fazendeiro constrói um império", new, channel='Other')]
+    shows = shows_by_id(mo.build_plan(catalog))
+    assert shows['CHAPTEROLD1'] == shows['CHAPTERNEW1'] != shows['CHAPTEROTHR']
+
+
+def test_one_shared_chapter_needs_a_similar_title():
+    catalog = [
+        video('KAWAPARTONE', "Ele ANIQUILOU o Protagonista e ROUBOU o Rank 1 da Academia! - Manhwa Recap",
+              "00:00 - Parte 1\n2:31:45 - Parte 2"),
+        video('KAWAPARTTWO', "(PT2) o NPC Mata o PROTAGONISTA e se Torna o RANK #1 da ACADEMIA! - Manhwa recap",
+              "00:00 - Parte 1\n2:31:45 - Parte 2"),
+        video('KAWAUNRELAT', "Fazendeiro constrói um império no deserto - Manhwa Recap", "2:31:45 - Parte 2"),
+    ]
+    plan = mo.build_plan(catalog)
+    shows = shows_by_id(plan)
+    assert shows['KAWAPARTONE'] == shows['KAWAPARTTWO'] != shows['KAWAUNRELAT']
+    assert {s['b'] for s in plan['suggestions']} == {'KAWAUNRELAT'}
+
+
+def test_early_chapter_timestamps_are_not_evidence():
+    intro = "00:00 - Intro\n00:30 - Parte 1\n05:00 - Resumo"
+    catalog = [video('INTROAAAAA1', "Arquimago reencarnou para recuperar tudo", intro),
+               video('INTROBBBBB1', "Fazendeiro constrói um império no deserto", intro)]
+    plan = mo.build_plan(catalog)
+    assert len(plan['series']) == 2 and plan['suggestions'] == []
+
+
+def test_detached_video_ignores_title_and_chapter_similarity():
+    catalog = [video('DETACHAAAA1', "Ele renasce em um mundo de monstros e desperta como o Rei dos Monstros"),
+               video('DETACHBBBB1', "Ele Renasceu em um MUNDO de MONSTROS e Desperta como o REI dos MONSTROS")]
+    plan = mo.build_plan(catalog, {'detach': ['DETACHBBBB1']})
+    assert len(plan['series']) == 2 and plan['suggestions'] == []
+
+
+def test_plan_writes_suggestions_csv(tmp_path):
+    catalog = [video('TRAIDOJOGAD', "O JOGADOR TOP #1  Foi TRAÍDO, Mas Ele Se Vingou de TODOS Eles!"),
+               video('TRAIDOPRINC', "O Príncipe Odiado Foi TRAÍDO, Mas Ele Se VINGOU De Todos Eles!")]
+    mo.write_plan(mo.build_plan(catalog), str(tmp_path))
+    with open(tmp_path / 'suggestions.csv', encoding='utf-8-sig', newline='') as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1 and rows[0]['merge'] == '- [TRAIDOJOGAD, TRAIDOPRINC]'
+
+
+def test_titles_differing_only_by_a_number_stay_apart():
+    catalog = [video('NUMBERS2000', "Ele Treinou por 2000 Dias e Agora no Jogo Todos São Muito Fracos"),
+               video('NUMBERS3000', "Ele Treinou por 3000 Dias e Agora no Jogo Todos São Muito Fracos")]
+    plan = mo.build_plan(catalog)
+    assert len(plan['series']) == 2 and len(plan['suggestions']) == 1
+
+
+def test_cumulative_reuploads_take_the_newest_part_when_an_early_one_is_missing():
+    base = "Fracassado Fica Preso Por 37 Anos No Mesmo Sonho"
+    chapters = "00:00 - Parte 1\n1:00:00 - Parte 2\n2:00:00 - Parte 3"
+    catalog = [video('CUMULPART02', f"{base}² - Manhwa", date='2026-02-03'),
+               video('CUMULPART03', f"{base}³ - Manhwa", chapters, date='2026-04-08'),
+               video('CUMULPART04', f"{base}⁴ - Manhwa", chapters + "\n3:00:00 - Parte 4", date='2026-06-16')]
+    by_id = members_by_id(mo.build_plan(catalog))
+    assert {k: m['code'] for k, m in by_id.items()} == {
+        'CUMULPART02': 'S01E02', 'CUMULPART03': 'S01E03', 'CUMULPART04': 'S01E04'}

@@ -11,6 +11,7 @@ youtube_api_key:                        # empty -> YOUTUBE_API_KEY from .env (me
 metadata_cache:                         # empty -> <state_dir>/youtube_metadata_cache.json
 users: []                               # all | [] (owner only) | [name1, name2]
 strip_title_patterns: []
+playlist_refresh_hours: 24               # re-read each channel's YouTube playlists this often (grouping signal); 0 = off
 state_dir: ./state
 scan_timeout_minutes: 30
 

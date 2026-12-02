@@ -9,6 +9,8 @@ Usage: manhwa_organizer.py [--config config.yaml] [--overrides overrides.yaml] <
 
 import argparse
 import csv
+import difflib
+import itertools
 import json
 import logging
 import os
@@ -17,7 +19,7 @@ import sys
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
 import yaml
@@ -46,6 +48,7 @@ SELF_PART_RE = re.compile(
 )
 RECAP_SUFFIX_RE = re.compile(
     r'(?i)\s*(?:(?:[-|｜–—:]\s*)?(?:manhwa\s+recap|resumo\s+manhwa|manhwa\s+cap)!?'
+    r'|[-|｜–—:]\s*manhwa'
     r'|\(\s*manhwa\s+recap\s*\)|\[\s*manhwa\s+recap\s*\])\s*$'
 )
 # Channel-specific part numbering at the start of titles:
@@ -55,9 +58,13 @@ TITLE_LEADING_PART_RE = re.compile(
     r'|#(\d{1,4})((?:\s*\+\s*\d{1,4})*)(?=\s))\s*'
 )
 # Whole story in one video; removed from names ("Final" is removed but not treated as a compilation)
-FULL_MARKER_RE = re.compile(r'(?i)[\[\(]\s*(?:full|complet[oa]|completar)\s*[\]\)]')
-END_MARKER_RE = re.compile(r'(?i)[\[\(]\s*(?:full|complet[oa]|completar|final(?:\s+chapter)?)\s*[\]\)]')
+FULL_MARKER_RE = re.compile(r'(?i)[\[\(]\s*(?:full|complet[oa]|completar)!?\s*[\]\)]')
+END_MARKER_RE = re.compile(r'(?i)[\[\(]\s*(?:full|complet[oa]|completar|final(?:\s+chapter)?)!?\s*[\]\)]')
 TIMESTAMP_RE = re.compile(r'\b\d{1,2}:\d{2}(?::\d{2})?\b')
+CHAPTER_LINE_RE = re.compile(r'^\W*(\d{1,2}):(\d{2})(?::(\d{2}))?\b')
+# Part number glued to the title as superscript digits: "... Como UM DRUÍDA⁴ - Manhwa"
+SUPERSCRIPT_PART_RE = re.compile(r'[⁰¹²³⁴⁵⁶⁷⁸⁹]+')
+SUPERSCRIPT_DIGITS = str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹', '0123456789')
 TITLE_YTID_RE = re.compile(r'\s*\[[A-Za-z0-9_-]{11}\]')
 HASHTAG_RE = re.compile(r',?\s*#[^\W\d]\w*')
 TITLE_TRAILING_PART_RE = re.compile(r'(?i)(\bmanhwa\s+recap)\s+(\d{1,4})\s*$')
@@ -67,6 +74,18 @@ INVALID_PATH_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 MAX_RANGE_SPAN = 2000
 MIN_TITLE_KEY_LEN = 8
 MAX_SHOW_NAME_LEN = 150
+
+# Same-channel evidence that two differently titled videos tell the same story
+MIN_CHAPTER_SECONDS = 600       # earlier chapters are intros that many videos share
+TITLE_SAME_RATIO = 0.9          # reworded title, enough on its own
+TITLE_RELATED_RATIO = 0.6       # enough together with one shared chapter timestamp
+TITLE_SUGGEST_RATIO = 0.7       # not enough on its own: reported for manual review
+SHARED_CHAPTERS_SAME = 2        # re-uploads with new parts appended keep the old chapter times
+# A channel playlist with at most this many videos is taken as one story ("Manhwa Recap" with
+# every upload of the channel is not); bigger ones are not even downloaded
+MAX_STORY_PLAYLIST_ITEMS = 60
+YOUTUBE_ID_BATCH = 50
+TITLE_NOISE_WORDS = {'manhwa', 'manhua', 'recap', 'resumo', 'completo', 'completa', 'full'}
 
 Part = Tuple[int, int]  # (start, end); a single part has start == end
 
@@ -89,6 +108,7 @@ DEFAULT_CONFIG = {
     'link_mode': 'hardlink',
     'users': 'all',
     'strip_title_patterns': [],
+    'playlist_refresh_hours': 24,
     'state_dir': './state',
     'scan_timeout_minutes': 30,
 }
@@ -153,6 +173,7 @@ class ParsedDescription:
     known_numbers: Set[int] = field(default_factory=set)          # every labelled number (yt + non-yt)
     self_part: Optional[int] = None                               # "This is part N"
     timestamp_parts: Set[int] = field(default_factory=set)        # "0:00 - Part 1" chapters (compilation)
+    chapter_times: Set[int] = field(default_factory=set)          # chapter start times in seconds
 
 
 def _to_part(match: re.Match) -> Optional[Part]:
@@ -179,6 +200,14 @@ def parse_description(summary: str) -> ParsedDescription:
                 parsed.self_part = int(self_match.group(1))
 
         if not URL_RE.search(line) and TIMESTAMP_RE.search(line):
+            chapter = CHAPTER_LINE_RE.match(line)
+            if chapter:
+                hours, minutes, seconds = chapter.groups()
+                if seconds is None:
+                    hours, minutes, seconds = 0, hours, minutes
+                start = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+                if start >= MIN_CHAPTER_SECONDS:
+                    parsed.chapter_times.add(start)
             part = parse_part_label(TIMESTAMP_RE.sub(' ', line))
             if part:
                 parsed.timestamp_parts.update(range(part[0], part[1] + 1))
@@ -257,6 +286,10 @@ def parse_title_part(title: str, channel: str = '') -> Optional[Part]:
     if match:
         number = int(match.group(2))
         return (number, number)
+    superscripts = SUPERSCRIPT_PART_RE.findall(text)
+    if superscripts:
+        number = int(superscripts[-1].translate(SUPERSCRIPT_DIGITS))
+        return (number, number)
     return None
 
 
@@ -269,6 +302,7 @@ def clean_title(title: str, channel: str = '', extra_patterns: Optional[List[str
     original = (title or '').strip()
     text = strip_channel_prefix(original, channel)
 
+    text = SUPERSCRIPT_PART_RE.sub('', text)
     text = TITLE_LEADING_PART_RE.sub('', text)
     text = TITLE_TRAILING_PART_RE.sub(r'\1', text)
     text = END_MARKER_RE.sub('', text)
@@ -292,6 +326,12 @@ def title_key(title: str, channel: str = '', extra_patterns: Optional[List[str]]
     """Normalized title used to group videos with identical titles."""
     cleaned = strip_accents(clean_title(title, channel, extra_patterns)).lower()
     return re.sub(r'[^a-z0-9]', '', cleaned)
+
+
+def title_words(title: str, channel: str = '', extra_patterns: Optional[List[str]] = None) -> List[str]:
+    """Words of the cleaned title, used to compare reworded titles of the same story."""
+    cleaned = strip_accents(clean_title(title, channel, extra_patterns)).lower()
+    return [word for word in re.findall(r'[a-z0-9]+', cleaned) if word not in TITLE_NOISE_WORDS]
 
 
 def sanitize_folder_name(name: str) -> str:
@@ -332,9 +372,94 @@ class UnionFind:
             self.parent[root_b] = root_a
 
 
+@dataclass
+class SimilarPair:
+    a: str
+    b: str
+    title_ratio: float      # 0 when the titles share too few words to be worth comparing
+    shared_chapters: int    # chapter start times (after the intro) present in both descriptions
+    numbers_differ: bool = False  # "Treinou 2000 Dias" vs "Treinou 3000 Dias": likely different stories
+
+    @property
+    def same_story(self) -> bool:
+        return ((self.title_ratio >= TITLE_SAME_RATIO and not self.numbers_differ)
+                or self.shared_chapters >= SHARED_CHAPTERS_SAME
+                or (self.shared_chapters >= 1 and self.title_ratio >= TITLE_RELATED_RATIO))
+
+    @property
+    def worth_reviewing(self) -> bool:
+        return self.shared_chapters >= 1 or self.title_ratio >= TITLE_SUGGEST_RATIO
+
+
+def similar_pairs(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
+                  overrides: dict, extra_patterns: List[str]) -> List[SimilarPair]:
+    """
+    Pairs of videos of the same channel whose titles or chapter lists look alike. Channels
+    re-upload a story under a reworded title, usually with new parts appended, and nothing in
+    the description links the uploads. Every pair of a channel is compared.
+    """
+    detached = set(overrides.get('detach') or [])
+    by_channel: Dict[str, List[str]] = defaultdict(list)
+    for ytid, video in videos.items():
+        if ytid not in detached:
+            by_channel[video.get('channel', '')].append(ytid)
+
+    words = {ytid: title_words(video.get('title', ''), video.get('channel', ''), extra_patterns)
+             for ytid, video in videos.items()}
+    texts = {ytid: ' '.join(ws) for ytid, ws in words.items()}
+    word_sets = {ytid: set(ws) for ytid, ws in words.items()}
+    comparable = {ytid for ytid, ws in words.items() if len(''.join(ws)) >= MIN_TITLE_KEY_LEN}
+    numbers = {ytid: {word for word in ws if any(c.isdigit() for c in word)} for ytid, ws in word_sets.items()}
+
+    pairs = []
+    for members in by_channel.values():
+        for a, b in itertools.combinations(sorted(members), 2):
+            info_a, info_b = parsed.get(a), parsed.get(b)
+            shared = len(info_a.chapter_times & info_b.chapter_times) if info_a and info_b else 0
+            ratio = 0.0
+            if a in comparable and b in comparable:
+                common = len(word_sets[a] & word_sets[b])
+                if shared or common * 2 >= min(len(word_sets[a]), len(word_sets[b])):
+                    ratio = difflib.SequenceMatcher(None, texts[a], texts[b], autojunk=False).ratio()
+            pair = SimilarPair(a, b, ratio, shared, numbers[a] != numbers[b])
+            if pair.same_story or pair.worth_reviewing:
+                pairs.append(pair)
+    return pairs
+
+
+def playlist_is_one_story(members: List[str], uf: UnionFind, videos: Dict[str, dict],
+                          parts: Dict[str, Part]) -> bool:
+    """
+    The groups a story playlist joins fit together as parts of one story: at most one of them
+    lacks part numbers (an unnumbered part 1), and no two of them both have a part 1 or share
+    two part numbers. Anything else is a list of unrelated stories ("Manhwas Completos").
+    """
+    roots = {uf.find(ytid) for ytid in members}
+    if len(roots) < 2:
+        return False
+    numbers: Dict[str, Set[int]] = {root: set() for root in roots}
+    for ytid in videos:
+        root = uf.find(ytid)
+        if root in roots and ytid in parts:
+            numbers[root].update(range(parts[ytid][0], parts[ytid][1] + 1))
+    if sum(1 for found in numbers.values() if not found) > 1:
+        return False
+    for a, b in itertools.combinations(sorted(roots), 2):
+        shared = numbers[a] & numbers[b]
+        if 1 in shared or len(shared) >= 2:
+            return False
+    return True
+
+
 def group_videos(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
-                 overrides: dict, extra_patterns: List[str]) -> List[List[str]]:
-    """Return connected components of library videos (phantom IDs excluded)."""
+                 overrides: dict, extra_patterns: List[str],
+                 pairs: Optional[List[SimilarPair]] = None,
+                 playlists: Optional[List[List[str]]] = None,
+                 parts: Optional[Dict[str, Part]] = None) -> List[List[str]]:
+    """
+    Return connected components of library videos (phantom IDs excluded).
+    playlists: video IDs of each story playlist (see story_playlists); parts: part number of each numbered video.
+    """
     detached = set(overrides.get('detach') or [])
     uf = UnionFind()
 
@@ -359,6 +484,18 @@ def group_videos(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
     for members in by_key.values():
         for other in members[1:]:
             uf.union(members[0], other)
+
+    if pairs is None:
+        pairs = similar_pairs(videos, parsed, overrides, extra_patterns)
+    for pair in pairs:
+        if pair.same_story:
+            uf.union(pair.a, pair.b)
+
+    for playlist in playlists or []:
+        members = [ytid for ytid in playlist if ytid in videos and ytid not in detached]
+        if playlist_is_one_story(members, uf, videos, parts or {}):
+            for other in members[1:]:
+                uf.union(members[0], other)
 
     for group in overrides.get('merge') or []:
         group = [g for g in group if g in videos]
@@ -540,6 +677,12 @@ def assign_episodes(members: List[dict]) -> None:
             place(member, start, end, 'multi-episodio')
         elif free and free[-1] - free[0] == len(free) - 1:
             place(member, free[0], free[-1], 'compilacao parcial')
+        elif free and free[-1] == end:
+            # "Parts 1-3" re-upload when only part 2 exists on its own: its new content is the tail
+            tail = end
+            while tail - 1 in free:
+                tail -= 1
+            place(member, tail, end, 'compilacao parcial')
         else:
             member['flags'].append('compilacao')
             specials.append(member)
@@ -609,11 +752,32 @@ def dedupe_catalog(catalog: List[dict]) -> Tuple[Dict[str, dict], Dict[str, List
     return videos, ignored
 
 
+def story_playlists(state: Optional[dict], videos: Dict[str, dict]) -> List[List[str]]:
+    """
+    Catalog videos of each channel playlist small enough to be one story (state: playlists.json).
+    Only videos of the playlist's own channel count: playlists also collect other channels' videos.
+    """
+    state = state or {}
+    video_channels = state.get('video_channels') or {}
+    result = []
+    for channel_id, channel in sorted((state.get('channels') or {}).items()):
+        for _, playlist in sorted((channel.get('playlists') or {}).items()):
+            if playlist.get('count', 0) > MAX_STORY_PLAYLIST_ITEMS:
+                continue
+            members = [ytid for ytid in dict.fromkeys(playlist.get('items') or [])
+                       if ytid in videos and video_channels.get(ytid) == channel_id]
+            if len(members) >= 2:
+                result.append(members)
+    return result
+
+
 def build_plan(catalog: List[dict], overrides: Optional[dict] = None,
-               applied: Optional[dict] = None, extra_patterns: Optional[List[str]] = None) -> dict:
+               applied: Optional[dict] = None, extra_patterns: Optional[List[str]] = None,
+               playlists: Optional[dict] = None) -> dict:
     """
     Build the reorganization plan from catalog entries.
     applied: previous state ({ytid: {'show': name, ...}}) used to keep show names stable.
+    playlists: channel playlists from YouTube (playlists.json), an extra grouping signal.
     """
     overrides = overrides or {}
     applied = applied or {}
@@ -625,8 +789,11 @@ def build_plan(catalog: List[dict], overrides: Optional[dict] = None,
     forced_parts = overrides.get('parts') or {}
     show_overrides = overrides.get('show_names') or {}
 
+    pairs = similar_pairs(videos, parsed, overrides, extra_patterns)
     series = []
-    for component in group_videos(videos, parsed, overrides, extra_patterns):
+    likely_parts = {ytid: part for ytid in videos if (part := decide_part(votes.get(ytid, [])).part)}
+    for component in group_videos(videos, parsed, overrides, extra_patterns, pairs,
+                                  story_playlists(playlists, videos), likely_parts):
         component_votes = {ytid: votes.get(ytid, []) for ytid in component}
         # "00:00 - Parte 1" chapters are often just sections of a standalone video; they only
         # count as a compilation range when other videos of the series carry real part numbers
@@ -688,8 +855,38 @@ def build_plan(catalog: List[dict], overrides: Optional[dict] = None,
     series.sort(key=lambda s: s['name'].casefold())
     summary = summarize(series)
     summary['ignored_duplicate_files'] = sum(len(v) for v in ignored_duplicates.values())
-    return {'series': series, 'summary': summary,
+    suggestions = merge_suggestions(series, pairs)
+    summary['merge_suggestions'] = len(suggestions)
+    return {'series': series, 'summary': summary, 'suggestions': suggestions,
             'ignored_duplicates': {k: [e.get('file') for e in v] for k, v in ignored_duplicates.items()}}
+
+
+def merge_suggestions(series: List[dict], pairs: List[SimilarPair]) -> List[dict]:
+    """
+    Look-alike videos that ended up in different shows: evidence too weak to merge on its own.
+    One row per pair of shows (its strongest pair of videos), with the overrides.yaml line that joins them.
+    """
+    member_of = {m['ytid']: m for show in series for m in show['members']}
+    best: Dict[Tuple[str, str], SimilarPair] = {}
+    for pair in pairs:
+        shows = (member_of[pair.a]['show'], member_of[pair.b]['show'])
+        if shows[0] == shows[1]:
+            continue
+        key = tuple(sorted(shows))
+        rank = (pair.shared_chapters, pair.title_ratio)
+        if key not in best or rank > (best[key].shared_chapters, best[key].title_ratio):
+            best[key] = pair
+
+    ordered = sorted(best.values(), key=lambda p: (-p.shared_chapters, -p.title_ratio, p.a, p.b))
+    return [{
+        'a': pair.a, 'b': pair.b,
+        'channel': member_of[pair.a]['channel'],
+        'title_a': member_of[pair.a]['title'], 'title_b': member_of[pair.b]['title'],
+        'show_a': member_of[pair.a]['show'], 'show_b': member_of[pair.b]['show'],
+        'title_similarity': round(pair.title_ratio, 2),
+        'shared_chapters': pair.shared_chapters,
+        'merge': f"- [{pair.a}, {pair.b}]",
+    } for pair in ordered]
 
 
 def resolve_name_collisions(series: List[dict]) -> None:
@@ -731,6 +928,8 @@ def summarize(series: List[dict]) -> dict:
     }
 
 
+SUGGESTION_CSV_FIELDS = ['channel', 'title_similarity', 'shared_chapters', 'title_a', 'title_b',
+                         'show_a', 'show_b', 'merge']
 PLAN_CSV_FIELDS = ['show', 'code', 'ytid', 'title', 'date', 'part', 'part_source', 'flags', 'channel', 'file', 'target']
 
 
@@ -747,6 +946,11 @@ def write_plan(plan: dict, state_dir: str) -> Tuple[str, str]:
                 row['part'] = '-'.join(str(n) for n in dict.fromkeys(member['part'])) if member['part'] else ''
                 row['flags'] = '; '.join(member['flags'])
                 writer.writerow(row)
+    # Always rewritten, so a stale list never outlives the plan it came from
+    with open(os.path.join(state_dir, 'suggestions.csv'), 'w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=SUGGESTION_CSV_FIELDS, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(plan.get('suggestions') or [])
     return json_path, csv_path
 
 
@@ -760,6 +964,7 @@ def print_plan_summary(summary: dict) -> None:
     print(f"   ⚠️  Conflicts:                 {summary['conflicts']}")
     print(f"   📅 Inferred by date:          {summary['inferred_by_date']}")
     print(f"   👯 Ignored duplicate files:   {summary.get('ignored_duplicate_files', 0)}")
+    print(f"   🔎 Possible merges to review: {summary.get('merge_suggestions', 0)} (suggestions.csv)")
 
 
 # --------------------------------------------------------------------------- #
@@ -960,6 +1165,107 @@ def make_youtube_metadata_fetcher(api_key: Optional[str], cache: Dict[str, Dict[
         return get_youtube_metadata(service_holder['service'], ytid, cache)
 
     return fetch
+
+
+class YouTubePlaylistApi:
+    """The three YouTube Data API reads behind refresh_playlists (1 quota unit per page of 50)."""
+
+    def __init__(self, service):
+        self.service = service
+
+    def _pages(self, resource, **params) -> List[dict]:
+        items, token = [], None
+        while True:
+            response = resource.list(maxResults=50, pageToken=token, **params).execute()
+            items.extend(response.get('items') or [])
+            token = response.get('nextPageToken')
+            if not token:
+                return items
+
+    def video_channels(self, ytids: List[str]) -> Dict[str, str]:
+        response = self.service.videos().list(part='snippet', id=','.join(ytids)).execute()
+        return {item['id']: item['snippet']['channelId'] for item in response.get('items') or []}
+
+    def channel_playlists(self, channel_id: str) -> List[dict]:
+        return [{'id': item['id'], 'title': item['snippet'].get('title', ''),
+                 'count': item['contentDetails'].get('itemCount', 0)}
+                for item in self._pages(self.service.playlists(), part='snippet,contentDetails',
+                                        channelId=channel_id)]
+
+    def playlist_items(self, playlist_id: str) -> List[str]:
+        return [item['contentDetails']['videoId']
+                for item in self._pages(self.service.playlistItems(), part='contentDetails',
+                                        playlistId=playlist_id)]
+
+
+def describe_api_error(error: Exception) -> str:
+    """Short reason without the request URL (which carries the API key)."""
+    response = getattr(error, 'resp', None)
+    if response is not None:
+        return f"HTTP {response.status} {getattr(error, 'reason', '') or ''}".strip()
+    return str(error)
+
+
+def refresh_playlists(state: dict, ytids: List[str], api, now: datetime, max_age_hours: float) -> dict:
+    """
+    Update the playlist cache (playlists.json) in place:
+      video_channels: {ytid: channel ID, '' when YouTube no longer has the video}
+      channels: {channel ID: {fetched_at, playlists: {playlist ID: {title, count, items}}}}
+    A channel is read again after max_age_hours, and then only playlists whose size changed are
+    downloaded. The first API error ends the run and keeps what was already cached.
+    """
+    video_channels = state.setdefault('video_channels', {})
+    channels = state.setdefault('channels', {})
+    stats = {'videos_resolved': 0, 'channels_refreshed': 0, 'playlists_fetched': 0, 'error': None}
+    try:
+        unknown = [ytid for ytid in ytids if ytid not in video_channels]
+        for start in range(0, len(unknown), YOUTUBE_ID_BATCH):
+            batch = unknown[start:start + YOUTUBE_ID_BATCH]
+            found = api.video_channels(batch)
+            for ytid in batch:
+                video_channels[ytid] = found.get(ytid, '')
+            stats['videos_resolved'] += len(found)
+
+        wanted = sorted({video_channels[ytid] for ytid in ytids if video_channels.get(ytid)})
+        for channel_id in wanted:
+            cached = channels.get(channel_id) or {}
+            fetched_at = cached.get('fetched_at')
+            if fetched_at and now - datetime.fromisoformat(fetched_at) < timedelta(hours=max_age_hours):
+                continue
+            old_playlists = cached.get('playlists') or {}
+            playlists = {}
+            for playlist in api.channel_playlists(channel_id):
+                entry = {'title': playlist['title'], 'count': playlist['count'], 'items': []}
+                old = old_playlists.get(playlist['id'])
+                if old and old.get('count') == entry['count']:
+                    entry['items'] = old.get('items') or []
+                elif 2 <= entry['count'] <= MAX_STORY_PLAYLIST_ITEMS:
+                    entry['items'] = api.playlist_items(playlist['id'])
+                    stats['playlists_fetched'] += 1
+                playlists[playlist['id']] = entry
+            channels[channel_id] = {'fetched_at': now.isoformat(), 'playlists': playlists}
+            stats['channels_refreshed'] += 1
+    except Exception as e:  # quota, network: grouping carries on with the cached playlists
+        stats['error'] = describe_api_error(e)
+    return stats
+
+
+def update_playlists(config: dict, ytids: List[str]) -> None:
+    """Refresh <state_dir>/playlists.json from YouTube; skipped without an API key or with 0 hours."""
+    max_age_hours = config.get('playlist_refresh_hours') or 0
+    if not config.get('youtube_api_key') or max_age_hours <= 0:
+        return
+    path = os.path.join(config['state_dir'], 'playlists.json')
+    state = load_json(path, {})
+    from googleapiclient.discovery import build
+    api = YouTubePlaylistApi(build('youtube', 'v3', developerKey=config['youtube_api_key'], cache_discovery=False))
+    stats = refresh_playlists(state, ytids, api, datetime.now(), max_age_hours)
+    if stats['videos_resolved'] or stats['channels_refreshed']:
+        save_json(path, state)
+    print(f"   🎵 Playlists: {stats['channels_refreshed']} channels refreshed, "
+          f"{stats['playlists_fetched']} playlists downloaded")
+    if stats['error']:
+        logging.warning(f"Playlist refresh stopped ({stats['error']}); using the cached playlists")
 
 
 def disk_catalog_entry(video: str, location: str, fetch_metadata) -> dict:
@@ -2030,6 +2336,7 @@ def catalog_from_disk(config: dict) -> int:
           f".info.json {sources['info.json']}, filename only {sources['filename']}")
     if not config.get('youtube_api_key'):
         print("   ⚠️  No YOUTUBE_API_KEY: only cached metadata and .info.json are used")
+    update_playlists(config, [entry['ytid'] for entry in entries if entry.get('ytid')])
     print(f"\n💾 Saved {path}")
     return 0
 
@@ -2064,7 +2371,8 @@ def cmd_plan(args, config: dict) -> int:
     catalog = load_json(catalog_path, [])
     overrides = load_yaml(args.overrides)
     applied = load_applied(config)
-    plan = build_plan(catalog, overrides, applied, config.get('strip_title_patterns') or [])
+    playlists = load_json(os.path.join(state_dir, 'playlists.json'), {})
+    plan = build_plan(catalog, overrides, applied, config.get('strip_title_patterns') or [], playlists)
 
     json_path, csv_path = write_plan(plan, state_dir)
     print_plan_summary(plan['summary'])
