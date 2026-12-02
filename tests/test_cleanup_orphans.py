@@ -61,3 +61,10 @@ def test_delete_and_remove_empty_dirs(tmp_path):
 
     assert co.remove_empty_dirs([str(tmp_path)]) == 1
     assert not sub.exists() and tmp_path.exists()
+
+
+def test_numbered_thumbnails_belong_to_their_video():
+    numbered = [f"{STEM}-1.jpg", f"{STEM}-2.jpg"]
+    assert co.find_orphans_in_dir(SIDECARS + numbered + [f"{STEM}.mp4"]) == []
+    assert co.find_orphans_in_dir(SIDECARS + numbered) == sorted(SIDECARS + numbered)
+

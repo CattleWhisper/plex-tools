@@ -24,7 +24,8 @@ VIDEO_EXTENSIONS = {
 IN_PROGRESS_SUFFIXES = ('.part', '.ytdl', '.temp')
 
 # "<anything> [<11-char id>].<ext...>" -> the ID is the last [...] before the first extension dot
-YTID_IN_NAME_RE = re.compile(r'\[([A-Za-z0-9_-]{11})\](?=\.[^\[\]]*$)')
+# '[id]' right before the extensions, or before the '-1', '-2'... of an extra thumbnail ('X [id]-2.jpg')
+YTID_IN_NAME_RE = re.compile(r'\[([A-Za-z0-9_-]{11})\](?:-\d+)?(?=\.[^\[\]]*$)')
 
 
 def setup_logging(level: str = "INFO") -> None:

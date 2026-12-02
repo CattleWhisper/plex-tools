@@ -1,11 +1,12 @@
 """Thumbnail likeness as a grouping signal: re-uploads of a story keep the same picture."""
 import json
+import os
 import random
 
 from PIL import Image, ImageDraw
 
 import manhwa_organizer as mo
-from tests.test_move import METADATA, env  # noqa: F401  (pytest fixture)
+from tests.test_move import METADATA, env, files, run  # noqa: F401  (env: pytest fixture)
 from tests.test_plan import shows_by_id, video
 
 
@@ -99,3 +100,234 @@ def test_catalog_stores_thumbnail_hashes(env):  # noqa: F811
     assert catalog['SWORDPART01']['thumb_hash'] is None          # fixture thumbnails are a flat colour
     assert json.loads((state / 'thumb_hashes.json').read_text())['LONELONELON']['hash'] == \
         catalog['LONELONELON']['thumb_hash']
+
+
+# --------------------------------------------------------------------------- #
+# Weekly refresh of the current YouTube thumbnail
+# --------------------------------------------------------------------------- #
+
+from datetime import datetime, timedelta   # noqa: E402
+from io import BytesIO                      # noqa: E402
+
+NOW = datetime(2026, 12, 2, 12, 0, 0)
+
+
+def jpeg_bytes(seed, size=(320, 180)):
+    buffer = BytesIO()
+    picture(seed, size).save(buffer, 'JPEG')
+    return buffer.getvalue()
+
+
+class FakeYouTube:
+    def __init__(self, pictures):
+        self.pictures = pictures    # {ytid: seed}; a missing ID is a video YouTube no longer has
+        self.calls = []
+
+    def __call__(self, ytid, quality='mqdefault'):
+        self.calls.append(ytid if quality == 'mqdefault' else f'{ytid}:{quality}')
+        seed = self.pictures.get(ytid)
+        if seed is None or (quality == 'maxresdefault' and not self.has_maxres):
+            return None
+        return jpeg_bytes(seed, (1280, 720) if quality == 'maxresdefault' else (320, 180))
+
+    has_maxres = True
+
+
+def entries_for(*ytids):
+    return [{'ytid': ytid, 'file': f'/media/Chan - x [{ytid}].mp4'} for ytid in ytids]
+
+
+def test_refresh_fetches_each_thumbnail_once_a_week():
+    youtube = FakeYouTube({'THUMBAAAAA1': 1})
+    entries, cache = entries_for('THUMBAAAAA1', 'GONEGONEGO1'), {}
+    stats = mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7)
+    assert sorted(youtube.calls) == ['GONEGONEGO1', 'THUMBAAAAA1'] and stats == {'checked': 2, 'saved': 0, 'error': None}
+    assert len(entries[0]['thumb_hashes_youtube']) == 1 and entries[1]['thumb_hashes_youtube'] == []
+
+    youtube.calls.clear()
+    again = entries_for('THUMBAAAAA1', 'GONEGONEGO1')
+    assert mo.refresh_youtube_thumbs(again, cache, youtube, NOW + timedelta(days=6), 7)['checked'] == 0
+    assert youtube.calls == [] and again[0]['thumb_hashes_youtube'] == entries[0]['thumb_hashes_youtube']
+
+    mo.refresh_youtube_thumbs(again, cache, youtube, NOW + timedelta(days=8), 7)
+    assert sorted(youtube.calls) == ['GONEGONEGO1', 'THUMBAAAAA1']
+
+
+def test_changed_thumbnail_is_added_and_the_previous_one_is_kept():
+    youtube = FakeYouTube({'THUMBAAAAA1': 1})
+    entries, cache = entries_for('THUMBAAAAA1'), {}
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7)
+    first = list(entries[0]['thumb_hashes_youtube'])
+
+    youtube.pictures['THUMBAAAAA1'] = 2
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=8), 7)
+    assert entries[0]['thumb_hashes_youtube'][:1] == first and len(entries[0]['thumb_hashes_youtube']) == 2
+
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=16), 7)   # unchanged: no duplicate
+    assert len(entries[0]['thumb_hashes_youtube']) == 2
+
+    del youtube.pictures['THUMBAAAAA1']                                               # video deleted later
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=24), 7)
+    assert len(entries[0]['thumb_hashes_youtube']) == 2
+
+
+def test_network_failure_stops_the_refresh_and_keeps_what_is_known():
+    youtube = FakeYouTube({'THUMBAAAAA1': 1, 'THUMBBBBBB1': 2})
+    entries, cache = entries_for('THUMBAAAAA1', 'THUMBBBBBB1'), {}
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7)
+    known = [list(e['thumb_hashes_youtube']) for e in entries]
+
+    calls = []
+
+    def offline(ytid, quality='mqdefault'):
+        calls.append(ytid)
+        raise OSError('network unreachable')
+    stats = mo.refresh_youtube_thumbs(entries, cache, offline, NOW + timedelta(days=8), 7, workers=1)
+    assert stats == {'checked': 0, 'saved': 0, 'error': 'network unreachable'} and len(calls) == 1
+    assert [e['thumb_hashes_youtube'] for e in entries] == known
+    assert mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=8), 7)['checked'] == 2
+
+
+def test_zero_days_turns_the_refresh_off():
+    youtube = FakeYouTube({'THUMBAAAAA1': 1})
+    entries = entries_for('THUMBAAAAA1')
+    assert mo.refresh_youtube_thumbs(entries, {}, youtube, NOW, 0) == {'checked': 0, 'saved': 0, 'error': None}
+    assert youtube.calls == [] and entries[0]['thumb_hashes_youtube'] == []
+
+
+def test_any_known_thumbnail_of_a_video_can_match(tmp_path):
+    downloaded, replaced, other = hashed(tmp_path, 1), hashed(tmp_path, 2), hashed(tmp_path, 3)
+    catalog = [
+        # Downloaded with picture 1; the channel later gave it picture 2, the same as the new upload
+        dict(video('ZOMBIEOLD01', "Ele DESTRÓI Hordas de Zumbis só Pra Encontrar uma Namorada!"),
+             thumb_hash=downloaded, thumb_hashes_youtube=[replaced]),
+        dict(video('ZOMBIENEW01', "Ninguém Sobrevive aos Zumbis… Exceto o Cara Desesperado Para CASAR!"),
+             thumb_hash=replaced, thumb_hashes_youtube=[replaced]),
+        dict(video('UNRELATED01', "Fazendeiro constrói um império no deserto"),
+             thumb_hash=other, thumb_hashes_youtube=[]),
+    ]
+    shows = shows_by_id(mo.build_plan(catalog))
+    assert shows['ZOMBIEOLD01'] == shows['ZOMBIENEW01'] != shows['UNRELATED01']
+
+
+def test_rereading_the_local_thumbnail_keeps_the_youtube_history(tmp_path):
+    video_path = tmp_path / 'Chan - Story [THUMBAAAAA1].mp4'
+    video_path.write_bytes(b'video')
+    save(picture(1), tmp_path / 'Chan - Story [THUMBAAAAA1].webp', 'WEBP')
+    entries, cache = [{'ytid': 'THUMBAAAAA1', 'file': str(video_path)}], {}
+    mo.add_thumb_hashes(entries, cache)
+    mo.refresh_youtube_thumbs(entries, cache, FakeYouTube({'THUMBAAAAA1': 2}), NOW, 7)
+    history = list(entries[0]['thumb_hashes_youtube'])
+
+    save(picture(3), tmp_path / 'Chan - Story [THUMBAAAAA1].webp', 'WEBP')
+    assert mo.add_thumb_hashes(entries, cache) == 1
+    assert cache['THUMBAAAAA1']['youtube_hashes'] == history and cache['THUMBAAAAA1']['youtube_checked']
+
+
+def test_catalog_refreshes_youtube_thumbnails_without_touching_local_files(env, monkeypatch):  # noqa: F811
+    local = env['inbox'] / 'Chan - Lone Story Here [LONELONELON].webp'
+    save(picture(7), local, 'WEBP')
+    before = local.read_bytes()
+    monkeypatch.setattr(mo, 'fetch_youtube_thumb', FakeYouTube({'LONELONELON': 8}))
+    assert mo.catalog_from_disk(dict(env['config'], youtube_api_key=None)) == 0
+
+    state = env['inbox'].parent / 'state'
+    catalog = {e['ytid']: e for e in json.loads((state / 'catalog.json').read_text())}
+    assert len(catalog['LONELONELON']['thumb_hashes_youtube']) == 1
+    assert catalog['LONELONELON']['thumb_hashes_youtube'][0] != catalog['LONELONELON']['thumb_hash']
+    assert catalog['SWORDPART01']['thumb_hashes_youtube'] == []
+    assert local.read_bytes() == before
+
+
+# --------------------------------------------------------------------------- #
+# The new YouTube thumbnail is saved next to the video; the downloaded one stays
+# --------------------------------------------------------------------------- #
+
+def test_new_youtube_thumbnail_is_saved_beside_the_video_and_the_old_one_stays(tmp_path, monkeypatch):
+    video_path = tmp_path / 'Chan - Story [THUMBAAAAA1].mp4'
+    video_path.write_bytes(b'video')
+    original = tmp_path / 'Chan - Story [THUMBAAAAA1].webp'
+    save(picture(1), original, 'WEBP')
+    before = original.read_bytes()
+    entries, cache = [{'ytid': 'THUMBAAAAA1', 'file': str(video_path)}], {}
+    mo.add_thumb_hashes(entries, cache)
+
+    youtube = FakeYouTube({'THUMBAAAAA1': 1})
+    monkeypatch.setattr(mo, 'fetch_youtube_thumb', youtube)
+    stats = mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7, save=mo.save_youtube_thumb)
+    assert stats['saved'] == 0 and entries[0]['thumb_hashes_youtube'] == []     # same picture as on disk
+
+    youtube.pictures['THUMBAAAAA1'] = 2
+    stats = mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=8), 7, save=mo.save_youtube_thumb)
+    saved = tmp_path / 'Chan - Story [THUMBAAAAA1]-1.jpg'
+    assert stats['saved'] == 1 and saved.read_bytes() == jpeg_bytes(2, (1280, 720))   # full-size version
+    assert original.read_bytes() == before
+
+    youtube.pictures['THUMBAAAAA1'] = 3
+    youtube.has_maxres = False
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=16), 7, save=mo.save_youtube_thumb)
+    assert (tmp_path / 'Chan - Story [THUMBAAAAA1]-2.jpg').read_bytes() == jpeg_bytes(3)
+    assert saved.read_bytes() == jpeg_bytes(2, (1280, 720)) and original.read_bytes() == before
+    assert mo.sidecar_image(str(video_path)) == str(original)                    # still the downloaded one
+
+
+def test_saved_youtube_thumbnail_follows_the_video_into_the_library(env, monkeypatch):  # noqa: F811
+    save(picture(7), env['inbox'] / 'Chan - Lone Story Here [LONELONELON].webp', 'WEBP')
+    monkeypatch.setattr(mo, 'fetch_youtube_thumb', FakeYouTube({'LONELONELON': 8}))
+    assert mo.catalog_from_disk(dict(env['config'], youtube_api_key=None)) == 0
+    assert (env['inbox'] / 'Chan - Lone Story Here [LONELONELON]-1.jpg').exists()
+
+    result, _ = run(env)
+    assert not result.count('error')
+    episode = os.path.join('Lone Story Here', 'Season 01', 'Lone Story Here - S01E01 [LONELONELON]')
+    library = files(env['library'])
+    assert f'{episode}-1.jpg' in library and f'{episode}.jpg' in library
+
+    again, _ = run(env, applied=result.applied)                                   # nothing left to do, nothing lost
+    assert not again.count('error') and files(env['library']) == library
+
+    renamed, _ = run(env, applied=again.applied, overrides={'show_names': {'LONELONELON': 'Renamed'}})
+    moved = os.path.join('Renamed', 'Season 01', 'Renamed - S01E01 [LONELONELON]')
+    assert not renamed.count('error')
+    assert {f'{moved}-1.jpg', f'{moved}.jpg'} <= set(files(env['library']))
+    assert not any('Lone Story Here' in path for path in files(env['library']))
+
+
+def test_dry_run_catalog_does_not_download_thumbnails(env, monkeypatch):  # noqa: F811
+    youtube = FakeYouTube({'LONELONELON': 8})
+    monkeypatch.setattr(mo, 'fetch_youtube_thumb', youtube)
+    before = files(env['inbox'])
+    assert mo.catalog_from_disk(dict(env['config'], youtube_api_key=None), dry_run=True) == 0
+    assert youtube.calls == [] and files(env['inbox']) == before
+
+
+def test_video_without_a_thumbnail_gets_the_youtube_one_under_its_own_name(tmp_path, monkeypatch):
+    video_path = tmp_path / 'Chan - Story [THUMBAAAAA1].mp4'
+    video_path.write_bytes(b'video')
+    entries, cache = [{'ytid': 'THUMBAAAAA1', 'file': str(video_path)}], {}
+    mo.add_thumb_hashes(entries, cache)
+    youtube = FakeYouTube({'THUMBAAAAA1': 1})
+    monkeypatch.setattr(mo, 'fetch_youtube_thumb', youtube)
+
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7, save=mo.save_youtube_thumb)
+    assert sorted(p.name for p in tmp_path.glob('*.jpg')) == ['Chan - Story [THUMBAAAAA1].jpg']
+
+    youtube.pictures['THUMBAAAAA1'] = 2
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=8), 7, save=mo.save_youtube_thumb)
+    assert sorted(p.name for p in tmp_path.glob('*.jpg')) == ['Chan - Story [THUMBAAAAA1]-1.jpg',
+                                                              'Chan - Story [THUMBAAAAA1].jpg']
+
+
+def test_numbered_thumbnail_of_a_deleted_video_is_an_orphan(env, monkeypatch):  # noqa: F811
+    save(picture(7), env['inbox'] / 'Chan - Lone Story Here [LONELONELON].webp', 'WEBP')
+    monkeypatch.setattr(mo, 'fetch_youtube_thumb', FakeYouTube({'LONELONELON': 8}))
+    assert mo.catalog_from_disk(dict(env['config'], youtube_api_key=None)) == 0
+    result, _ = run(env)
+    episode = os.path.join('Lone Story Here', 'Season 01', 'Lone Story Here - S01E01 [LONELONELON]')
+    assert f'{episode}-1.jpg' in files(env['library'])
+
+    os.remove(env['library'] / f'{episode}.mp4')                                  # deleted in Plex
+    cleanup = mo.ApplyResult()
+    mo.cleanup_orphans(str(env['library']), cleanup, dry_run=False)
+    assert not any('LONELONELON' in path for path in files(env['library']))
+

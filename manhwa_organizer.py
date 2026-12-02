@@ -86,6 +86,8 @@ SHARED_CHAPTERS_SAME = 2        # re-uploads with new parts appended keep the ol
 THUMB_HASH_SIZE = 16
 THUMB_SAME_DISTANCE = 20
 THUMB_MIN_DETAIL_BITS = 16      # flat images (blank placeholders) hash to almost all zeros or ones
+YOUTUBE_THUMB_URL = 'https://i.ytimg.com/vi/{ytid}/{quality}.jpg'
+YOUTUBE_THUMB_WORKERS = 8
 # A channel playlist with at most this many videos is taken as one story ("Manhwa Recap" with
 # every upload of the channel is not); bigger ones are not even downloaded
 MAX_STORY_PLAYLIST_ITEMS = 60
@@ -114,6 +116,7 @@ DEFAULT_CONFIG = {
     'users': 'all',
     'strip_title_patterns': [],
     'playlist_refresh_hours': 24,
+    'thumb_refresh_days': 7,
     'state_dir': './state',
     'scan_timeout_minutes': 30,
 }
@@ -417,7 +420,10 @@ def similar_pairs(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
     word_sets = {ytid: set(ws) for ytid, ws in words.items()}
     comparable = {ytid for ytid, ws in words.items() if len(''.join(ws)) >= MIN_TITLE_KEY_LEN}
     numbers = {ytid: {word for word in ws if any(c.isdigit() for c in word)} for ytid, ws in word_sets.items()}
-    thumbs = {ytid: int(video['thumb_hash'], 16) for ytid, video in videos.items() if video.get('thumb_hash')}
+    # Every picture known for a video: the downloaded one and each version YouTube has shown since
+    thumbs = {ytid: [int(value, 16) for value in [video.get('thumb_hash'), *(video.get('thumb_hashes_youtube') or [])]
+                     if value]
+              for ytid, video in videos.items()}
 
     pairs = []
     for members in by_channel.values():
@@ -429,8 +435,8 @@ def similar_pairs(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
                 common = len(word_sets[a] & word_sets[b])
                 if shared or common * 2 >= min(len(word_sets[a]), len(word_sets[b])):
                     ratio = difflib.SequenceMatcher(None, texts[a], texts[b], autojunk=False).ratio()
-            same_thumbnail = (a in thumbs and b in thumbs
-                              and bin(thumbs[a] ^ thumbs[b]).count('1') <= THUMB_SAME_DISTANCE)
+            same_thumbnail = any(bin(x ^ y).count('1') <= THUMB_SAME_DISTANCE
+                                 for x in thumbs[a] for y in thumbs[b])
             pair = SimilarPair(a, b, ratio, shared, numbers[a] != numbers[b], same_thumbnail)
             if pair.same_story or pair.worth_reviewing:
                 pairs.append(pair)
@@ -1116,13 +1122,24 @@ def cached_listdir(directory: str) -> List[str]:
     return _listdir_cache[directory]
 
 
+NUMBERED_THUMB_SUFFIX_RE = re.compile(r'-\d+\.jpg')
+
+
+def is_companion_name(name: str, video_base: str) -> bool:
+    """'X [id].info.json', 'X [id].pt.srt', and the extra thumbnails 'X [id]-1.jpg', 'X [id]-2.jpg'..."""
+    if not name.startswith(video_base):
+        return False
+    rest = name[len(video_base):]
+    return rest.startswith('.') or bool(NUMBERED_THUMB_SUFFIX_RE.fullmatch(rest))
+
+
 def video_sidecars(video: str) -> List[str]:
     """Files next to the video sharing its name: 'X [id].info.json', 'X [id].pt.srt', 'X [id].webp'..."""
     base = os.path.splitext(os.path.basename(video))[0]
     directory = os.path.dirname(video)
     # Only known companions: yt-dlp leftovers like '.f137.mp4.part', '.f140.m4a' or '.temp.mp4' stay put
     names = [os.path.join(directory, name) for name in cached_listdir(directory)
-             if name.startswith(base + '.') and name != os.path.basename(video) and not is_os_junk(name)
+             if is_companion_name(name, base) and name != os.path.basename(video) and not is_os_junk(name)
              and name.lower().endswith(MANAGED_SIDECAR_SUFFIXES)]
     return sorted(path for path in names if os.path.exists(path))
 
@@ -1177,9 +1194,9 @@ def make_youtube_metadata_fetcher(api_key: Optional[str], cache: Dict[str, Dict[
     return fetch
 
 
-def thumb_hash(path: str) -> Optional[str]:
+def thumb_hash(path) -> Optional[str]:
     """
-    Difference hash of an image as hex: one bit per pixel of a 16x16 grid, set when the pixel is
+    Difference hash of an image (a path or a file object) as hex: one bit per pixel of a 16x16 grid, set when the pixel is
     brighter than its right neighbour. Survives resizing, recompression and a small badge.
     None when the file cannot be read or the picture is flat (nothing to compare).
     """
@@ -1217,11 +1234,103 @@ def add_thumb_hashes(entries: List[dict], cache: Dict[str, dict]) -> int:
         stat = os.stat(image)
         cached = cache.get(entry['ytid']) or {}
         if cached.get('size') != stat.st_size or cached.get('mtime') != stat.st_mtime:
-            cached = {'size': stat.st_size, 'mtime': stat.st_mtime, 'hash': thumb_hash(image)}
+            # The YouTube history of the same cache entry is kept
+            cached = dict(cached, size=stat.st_size, mtime=stat.st_mtime, hash=thumb_hash(image))
             cache[entry['ytid']] = cached
             computed += 1
-        entry['thumb_hash'] = cached['hash']
+        entry['thumb_hash'] = cached.get('hash')
     return computed
+
+
+def fetch_youtube_thumb(ytid: str, quality: str = 'mqdefault') -> Optional[bytes]:
+    """
+    Current thumbnail of a video from YouTube's image host (no API key or quota); None when it is
+    gone. 'mqdefault' (320x180) always exists for a live video, 'maxresdefault' (1280x720) often.
+    """
+    import requests
+    response = requests.get(YOUTUBE_THUMB_URL.format(ytid=ytid, quality=quality), timeout=15)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.content
+
+
+def save_youtube_thumb(entry: dict, data: bytes, now: datetime) -> Optional[str]:
+    """
+    Keep a thumbnail YouTube now shows next to the video, under the video's own name: '<video name>.jpg'
+    when the video has no image yet, otherwise the first free '<video name>-1.jpg', '-2.jpg'... It is
+    saved in full size when YouTube has it (data is the small version already downloaded). No existing
+    image is ever replaced. The new file is a sidecar like the subtitles: apply moves it with the video.
+    """
+    base = os.path.splitext(entry['file'])[0]
+    path = f"{base}.jpg"
+    number = 0
+    while sidecar_image(entry['file']) and (number == 0 or os.path.exists(path)):
+        number += 1
+        path = f"{base}-{number}.jpg"
+    try:
+        data = fetch_youtube_thumb(entry['ytid'], 'maxresdefault') or data
+    except Exception as e:
+        logging.debug(f"No full-size thumbnail for {entry['ytid']}: {describe_api_error(e)}")
+    try:
+        tmp = f"{path}.tmp"
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        logging.warning(f"Could not save the new thumbnail {path}: {e}")
+        return None
+    return path
+
+
+def refresh_youtube_thumbs(entries: List[dict], cache: Dict[str, dict], fetch, now: datetime,
+                           max_age_days: float, workers: int = YOUTUBE_THUMB_WORKERS, save=None) -> dict:
+    """
+    Channels replace the thumbnail of an old upload with the one of its re-upload, and the image on
+    disk is the one from download day. Every max_age_days the current YouTube thumbnail of each
+    video is hashed, and a picture not seen before (neither on disk nor earlier on YouTube) is added
+    to the video's history in cache (youtube_hashes, youtube_checked) and handed to
+    save(entry, data, now). Earlier pictures stay in the history. Sets 'thumb_hashes_youtube' on
+    every entry. The first network error ends the run; unchecked videos are tried again next time.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from io import BytesIO
+    stats = {'checked': 0, 'saved': 0, 'error': None}
+    by_id = {entry['ytid']: entry for entry in entries}
+
+    def is_due(ytid: str) -> bool:
+        checked = (cache.get(ytid) or {}).get('youtube_checked')
+        return not checked or now - datetime.fromisoformat(checked) >= timedelta(days=max_age_days)
+
+    def check(ytid: str):
+        if stats['error']:
+            return ytid, False, None, None
+        try:
+            data = fetch(ytid)
+            return ytid, True, thumb_hash(BytesIO(data)) if data else None, data
+        except Exception as e:
+            stats['error'] = describe_api_error(e)
+            return ytid, False, None, None
+
+    due = [entry['ytid'] for entry in entries if is_due(entry['ytid'])] if max_age_days > 0 else []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for ytid, checked, value, data in pool.map(check, due):
+            if not checked:
+                continue
+            cached = cache.setdefault(ytid, {})
+            history = cached.setdefault('youtube_hashes', [])
+            known = [seen for seen in [cached.get('hash'), *history] if seen]
+            if value and all(bin(int(value, 16) ^ int(seen, 16)).count('1') > THUMB_SAME_DISTANCE
+                             for seen in known):
+                history.append(value)
+                if save and save(by_id[ytid], data, now):
+                    stats['saved'] += 1
+            cached['youtube_checked'] = now.isoformat()
+            stats['checked'] += 1
+
+    for entry in entries:
+        entry['thumb_hashes_youtube'] = list((cache.get(entry['ytid']) or {}).get('youtube_hashes') or [])
+    return stats
 
 
 class YouTubePlaylistApi:
@@ -1921,7 +2030,7 @@ def cleanup_orphans(target_root: str, result: ApplyResult, dry_run: bool) -> Non
             if (path in removed_paths or path in moved_away or os.path.basename(path) in SERIES_ASSETS
                     or os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS or not is_managed_sidecar(path)):
                 continue
-            if not any(path.startswith(base + '.') for base in video_bases):
+            if not any(is_companion_name(path, base) for base in video_bases):
                 remove_managed_file(path, target_root, result, dry_run, 'orphan sidecar')
 
         subdirs_alive = any(os.path.isdir(os.path.join(dirpath, d)) and
@@ -2339,7 +2448,7 @@ def ensure_channel_collections(section, channels: Set[str], dry_run: bool = True
 
 def cmd_catalog(args, config: dict) -> int:
     if config.get('inbox_dir'):
-        return catalog_from_disk(config)
+        return catalog_from_disk(config, dry_run=getattr(args, 'dry_run', False))
     plex = connect_to_plex(config)
     section = plex.library.section(config['source_library'])
     print(f"\n📚 Reading library: {section.title} ({section.type}, {section.totalSize} items)")
@@ -2358,7 +2467,7 @@ def cmd_catalog(args, config: dict) -> int:
     return 0
 
 
-def catalog_from_disk(config: dict) -> int:
+def catalog_from_disk(config: dict, dry_run: bool = False) -> int:
     """Catalog the library tree and the inbox; metadata from the YouTube cache/API like youtube_hydrator.py."""
     state_dir = config['state_dir']
     inbox_dir = os.path.expanduser(config['inbox_dir'])
@@ -2381,7 +2490,11 @@ def catalog_from_disk(config: dict) -> int:
     thumbs_path = os.path.join(state_dir, 'thumb_hashes.json')
     thumb_cache = load_json(thumbs_path, {})
     thumbs_read = add_thumb_hashes(entries, thumb_cache)
-    if thumbs_read:
+    # A dry run writes nothing next to the videos, so it only uses the thumbnails already known
+    youtube_thumbs = refresh_youtube_thumbs(entries, thumb_cache, fetch_youtube_thumb, datetime.now(),
+                                            0 if dry_run else config.get('thumb_refresh_days') or 0,
+                                            save=save_youtube_thumb)
+    if thumbs_read or youtube_thumbs['checked']:
         save_json(thumbs_path, thumb_cache)
     path = os.path.join(state_dir, 'catalog.json')
     save_json(path, entries)
@@ -2396,7 +2509,10 @@ def catalog_from_disk(config: dict) -> int:
     print(f"   📡 Channels:               {len({e['channel'] for e in entries})}")
     print(f"   🌐 Metadata: YouTube {sources['youtube']} ({len(cache) - cached_before} API calls), "
           f".info.json {sources['info.json']}, filename only {sources['filename']}")
-    print(f"   🖼️  Thumbnails: {sum(1 for e in entries if e.get('thumb_hash'))} hashed ({thumbs_read} read now)")
+    print(f"   🖼️  Thumbnails: {sum(1 for e in entries if e.get('thumb_hash'))} hashed ({thumbs_read} read now), "
+          f"{youtube_thumbs['checked']} checked on YouTube, {youtube_thumbs['saved']} new saved")
+    if youtube_thumbs['error']:
+        logging.warning(f"YouTube thumbnail refresh stopped ({youtube_thumbs['error']}); retried on the next run")
     if not config.get('youtube_api_key'):
         print("   ⚠️  No YOUTUBE_API_KEY: only cached metadata and .info.json are used")
     update_playlists(config, [entry['ytid'] for entry in entries if entry.get('ytid')])
@@ -2628,7 +2744,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--overrides', default='overrides.yaml', help="Path to overrides.yaml")
     subparsers = parser.add_subparsers(dest='command', required=True)
 
-    catalog_parser = subparsers.add_parser('catalog', help="Read the source library into catalog.json (read-only)")
+    catalog_parser = subparsers.add_parser('catalog', help="Read the videos into catalog.json (read-only in Plex)")
+    catalog_parser.add_argument('--dry-run', action='store_true',
+                                help="Do not check YouTube for new thumbnails (they are saved next to the videos)")
     catalog_parser.set_defaults(func=cmd_catalog)
 
     watch_parser = subparsers.add_parser('export-watch', help="Export watch state to watch.json (read-only)")
