@@ -663,3 +663,32 @@ def test_cumulative_reuploads_take_the_newest_part_when_an_early_one_is_missing(
     by_id = members_by_id(mo.build_plan(catalog))
     assert {k: m['code'] for k, m in by_id.items()} == {
         'CUMULPART02': 'S01E02', 'CUMULPART03': 'S01E03', 'CUMULPART04': 'S01E04'}
+
+
+def test_gap_in_the_list_is_not_this_video_when_it_is_newer_than_the_last_listed_part():
+    # Part 3 was deleted from YouTube, so the list of part 5 skips it; part 5 is not the missing part 3
+    listed = 'Part 1 https://youtu.be/GAPGAPGAP01\nPart 2 https://youtu.be/GAPGAPGAP02'
+    catalog = [
+        video('GAPGAPGAP01', 'Mosquito Evolves', 'This is part 1', date='2026-01-01'),
+        video('GAPGAPGAP02', 'Mosquito Evolves', 'Part 1 https://youtu.be/GAPGAPGAP01\nThis is part 2',
+              date='2026-01-10'),
+        video('GAPGAPGAP04', 'Mosquito Evolves', f'{listed}\nThis is part 4', date='2026-01-30'),
+        video('GAPGAPGAP05', 'Mosquito Evolves', f'{listed}\nPart 4 https://youtu.be/GAPGAPGAP04',
+              date='2026-02-10'),
+    ]
+    by_id = members_by_id(mo.build_plan(catalog))
+    assert tuple(by_id['GAPGAPGAP05']['part']) == (5, 5) and by_id['GAPGAPGAP05']['code'] == 'S01E05'
+    assert by_id['GAPGAPGAP04']['code'] == 'S01E04'
+
+
+def test_gap_in_the_list_is_this_video_when_the_list_was_completed_later():
+    # The description of part 2 was edited to list every part: the hole in the list is the video itself
+    catalog = [
+        video('HOLEHOLE001', 'Farmer Awakens', 'This is part 1', date='2026-01-01'),
+        video('HOLEHOLE002', 'Farmer Awakens',
+              'Part 1 https://youtu.be/HOLEHOLE001\nPart 3 https://youtu.be/HOLEHOLE003', date='2026-01-10'),
+        video('HOLEHOLE003', 'Farmer Awakens', 'Part 1 https://youtu.be/HOLEHOLE001', date='2026-01-20'),
+    ]
+    by_id = members_by_id(mo.build_plan(catalog))
+    assert by_id['HOLEHOLE002']['code'] == 'S01E02' and by_id['HOLEHOLE003']['code'] == 'S01E03'
+

@@ -13,6 +13,7 @@ users: []                               # all | [] (owner only) | [name1, name2]
 strip_title_patterns: []
 playlist_refresh_hours: 24               # re-read each channel's YouTube playlists this often (grouping signal); 0 = off
 thumb_refresh_days: 7                    # re-check each video's current YouTube thumbnail this often (grouping signal); 0 = off
+thumb_ocr: true                          # read the part number drawn on thumbnails (needs requirements-ocr.txt; skipped when not installed)
 state_dir: ./state
 scan_timeout_minutes: 30
 

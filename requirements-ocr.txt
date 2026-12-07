@@ -1,0 +1,3 @@
+# Optional: reads the part number drawn on thumbnails (manhwa_organizer.py, thumb_ocr).
+# Kept apart because it pulls onnxruntime and OpenCV; the Docker image installs it.
+rapidocr-onnxruntime==1.4.4

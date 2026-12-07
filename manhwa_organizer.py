@@ -86,6 +86,13 @@ SHARED_CHAPTERS_SAME = 2        # re-uploads with new parts appended keep the ol
 THUMB_HASH_SIZE = 16
 THUMB_SAME_DISTANCE = 20
 THUMB_MIN_DETAIL_BITS = 16      # flat images (blank placeholders) hash to almost all zeros or ones
+# Part number drawn on the thumbnail: always large, sometimes a range ("1-6")
+THUMB_PART_RE = re.compile(r'\s*#?\s*(\d{1,3})(?:\s*[-–~]\s*(\d{1,3}))?\s*\.?\s*')
+THUMB_PART_MIN_HEIGHT = 0.15    # of the picture height: part numbers measure 0.19 or more, story text 0.06
+THUMB_PART_MIN_CONFIDENCE = 0.9
+THUMB_PART_MIN_VIDEOS = 3       # a series numbers its thumbnails when this many carry different numbers
+THUMB_OCR_SIZE = (640, 360)     # second OCR pass: the picture shrunk to this size...
+THUMB_OCR_BORDER = 120          # ...inside a white border, where numbers touching the edge are found
 YOUTUBE_THUMB_URL = 'https://i.ytimg.com/vi/{ytid}/{quality}.jpg'
 YOUTUBE_THUMB_WORKERS = 8
 # A channel playlist with at most this many videos is taken as one story ("Manhwa Recap" with
@@ -117,6 +124,7 @@ DEFAULT_CONFIG = {
     'strip_title_patterns': [],
     'playlist_refresh_hours': 24,
     'thumb_refresh_days': 7,
+    'thumb_ocr': True,
     'state_dir': './state',
     'scan_timeout_minutes': 30,
 }
@@ -537,7 +545,12 @@ class PartDecision:
     strength: float = 0  # heaviest single piece of evidence for the chosen part
 
 
-def infer_part_from_gap(ytid: str, info: ParsedDescription) -> Optional[int]:
+def infer_part_from_gap(ytid: str, info: ParsedDescription, videos: Optional[Dict[str, dict]] = None) -> Optional[int]:
+    """
+    A description lists the other parts: this video is the next number, or the single hole in the list.
+    The hole only counts when the list was completed afterwards. A video published after the last listed
+    part comes after it: the hole is then a part that was deleted from YouTube.
+    """
     if any(target == ytid for target, _ in info.links) or not info.known_numbers:
         return None
     highest = max(info.known_numbers)
@@ -545,11 +558,17 @@ def infer_part_from_gap(ytid: str, info: ParsedDescription) -> Optional[int]:
     if not gaps:
         return highest + 1
     if len(gaps) == 1:
+        own_date = ((videos or {}).get(ytid) or {}).get('date') or ''
+        last_dates = [videos[target].get('date') or '' for target, part in info.links
+                      if part[1] == highest and videos and target in videos]
+        if own_date and last_dates and all(date and date < own_date for date in last_dates):
+            return highest + 1
         return gaps[0]
     return None
 
 
 # Description evidence outranks titles (titles vary and are sometimes wrong)
+WEIGHT_THUMB = 4    # the number drawn on the thumbnail settles the part: descriptions are copied between videos
 WEIGHT_SELF = 3
 WEIGHT_CITED = 2
 WEIGHT_TITLE = 1.5
@@ -579,7 +598,7 @@ def collect_votes(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
                 source = 'self-link' if target == ytid else f'cited:{ytid}'
                 votes[target].append((next(iter(parts)), WEIGHT_CITED, source))
 
-        gap = infer_part_from_gap(ytid, info)
+        gap = infer_part_from_gap(ytid, info, videos)
         if gap is not None:
             votes[ytid].append(((gap, gap), WEIGHT_GAP, 'gap'))
 
@@ -589,6 +608,22 @@ def collect_votes(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
             votes[ytid].append((part, WEIGHT_TITLE, 'title'))
 
     return votes
+
+
+def thumb_part_votes(members: List[dict]) -> Dict[str, Part]:
+    """
+    Part numbers read from the thumbnails of one series ({ytid: part}), when the series numbers them:
+    at least THUMB_PART_MIN_VIDEOS videos with mostly different numbers. A number far beyond the size
+    of the series is a misreading (a new "6" pasted over an old "2" reads as 62) or part of the drawing.
+    """
+    limit = 2 * len(members) + 5
+    readings = {video['ytid']: (video['thumb_part'][0], video['thumb_part'][1]) for video in members
+                if video.get('thumb_part') and video['thumb_part'][1] <= limit}
+    if len(readings) < THUMB_PART_MIN_VIDEOS:
+        return {}
+    if len(set(readings.values())) < max(THUMB_PART_MIN_VIDEOS, 0.7 * len(readings)):
+        return {}
+    return readings
 
 
 def decide_part(votes: List[Tuple[Part, float, str]], forced=None) -> PartDecision:
@@ -606,7 +641,7 @@ def decide_part(votes: List[Tuple[Part, float, str]], forced=None) -> PartDecisi
         best_single[part] = max(best_single[part], weight)
         sources[part].append(source)
 
-    ranked = sorted(totals, key=lambda p: (-totals[p], -best_single[p], p))
+    ranked = sorted(totals, key=lambda p: ('thumb' not in sources[p], -totals[p], -best_single[p], p))
     winner = ranked[0]
     strength = best_single[winner]
     # A title "... Recap 5" on a video cited as "Part 1-5" agrees with the range: not a conflict
@@ -811,6 +846,8 @@ def build_plan(catalog: List[dict], overrides: Optional[dict] = None,
     for component in group_videos(videos, parsed, overrides, extra_patterns, pairs,
                                   story_playlists(playlists, videos), likely_parts):
         component_votes = {ytid: votes.get(ytid, []) for ytid in component}
+        for ytid, part in thumb_part_votes([videos[ytid] for ytid in component]).items():
+            component_votes[ytid] = component_votes[ytid] + [(part, WEIGHT_THUMB, 'thumb')]
         # "00:00 - Parte 1" chapters are often just sections of a standalone video; they only
         # count as a compilation range when other videos of the series carry real part numbers
         if not any(source != 'timestamps' for vs in component_votes.values() for _, _, source in vs):
@@ -1240,6 +1277,104 @@ def add_thumb_hashes(entries: List[dict], cache: Dict[str, dict]) -> int:
             computed += 1
         entry['thumb_hash'] = cached.get('hash')
     return computed
+
+
+def thumb_numbers(texts: List[Tuple[str, float, float]], height: float) -> Set[Part]:
+    """Large, confidently read numbers or ranges among OCR texts (text, confidence, text height in pixels)."""
+    numbers = set()
+    for text, confidence, text_height in texts or []:
+        match = THUMB_PART_RE.fullmatch(text)
+        if not match or confidence < THUMB_PART_MIN_CONFIDENCE or text_height < THUMB_PART_MIN_HEIGHT * height:
+            continue
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) else start
+        if 0 < start <= end:
+            numbers.add((start, end))
+    return numbers
+
+
+def read_thumb_part(path: str, ocr) -> Optional[Part]:
+    """
+    The part number drawn on a thumbnail, or None. ocr(image) returns (text, confidence, text height
+    in pixels) for each text found. The picture is read twice, as it is and shrunk inside a white
+    border: the single large number both readings agree on is the part. One reading alone misreads
+    about 1 picture in 100 (measured on the real library); the two together misread none of 368.
+    """
+    from PIL import Image
+    try:
+        with Image.open(path) as image:
+            picture = image.convert('RGB')
+    except Exception as e:   # missing, truncated, unknown format
+        logging.debug(f"No thumbnail part for {path}: {e}")
+        return None
+    first = thumb_numbers(ocr(picture), picture.size[1])
+    if not first:
+        return None
+    width, height = THUMB_OCR_SIZE
+    padded = Image.new('RGB', (width + 2 * THUMB_OCR_BORDER, height + 2 * THUMB_OCR_BORDER), 'white')
+    padded.paste(picture.resize(THUMB_OCR_SIZE, Image.LANCZOS), (THUMB_OCR_BORDER, THUMB_OCR_BORDER))
+    agreed = first & thumb_numbers(ocr(padded), height)
+    return next(iter(agreed)) if len(agreed) == 1 else None
+
+
+def make_thumb_ocr():
+    """OCR engine for read_thumb_part, or None when rapidocr-onnxruntime is not installed (optional)."""
+    try:
+        import numpy
+        from rapidocr_onnxruntime import RapidOCR
+    except ImportError:
+        return None
+    engine = RapidOCR()
+
+    def ocr(image) -> List[Tuple[str, float, float]]:
+        result, _ = engine(numpy.ascontiguousarray(numpy.asarray(image)[:, :, ::-1]))   # RGB to BGR
+        return [(text, float(confidence), max(point[1] for point in box) - min(point[1] for point in box))
+                for box, text, confidence in result or []]
+
+    return ocr
+
+
+def thumbnail_images(video: str) -> List[str]:
+    """Every picture of a video: the yt-dlp thumbnail and the later ones from YouTube ('-1.jpg', '-2.jpg'...)."""
+    base = os.path.splitext(video)[0]
+    images = [image] if (image := sidecar_image(video)) else []
+    number = 1
+    while os.path.exists(f"{base}-{number}.jpg"):
+        images.append(f"{base}-{number}.jpg")
+        number += 1
+    return images
+
+
+def add_thumb_parts(entries: List[dict], cache: Dict[str, dict], ocr) -> int:
+    """
+    Set 'thumb_part' ([start, end] or None) on each catalog entry: the part number drawn on its
+    thumbnails. Pictures of one video that show different numbers give None. cache (thumb_hashes.json,
+    {ytid: {'parts': {image suffix: {size, mtime, part}}}}) spares reading unchanged images again; it
+    is updated in place. Without ocr only the cached readings are used. Returns how many images were read.
+    """
+    read = 0
+    for entry in entries:
+        video = entry.get('file') or ''
+        base = os.path.splitext(video)[0]
+        known = (cache.get(entry['ytid']) or {}).get('parts') or {}
+        current, parts = {}, set()
+        for image in thumbnail_images(video):
+            suffix = image[len(base):]
+            stat = os.stat(image)
+            cached = known.get(suffix) or {}
+            if cached.get('size') != stat.st_size or cached.get('mtime') != stat.st_mtime:
+                if not ocr:
+                    continue
+                part = read_thumb_part(image, ocr)
+                cached = {'size': stat.st_size, 'mtime': stat.st_mtime, 'part': list(part) if part else None}
+                read += 1
+            current[suffix] = cached
+            if cached.get('part'):
+                parts.add(tuple(cached['part']))
+        if current or known:
+            cache.setdefault(entry['ytid'], {})['parts'] = current
+        entry['thumb_part'] = list(next(iter(parts))) if len(parts) == 1 else None
+    return read
 
 
 def fetch_youtube_thumb(ytid: str, quality: str = 'mqdefault') -> Optional[bytes]:
@@ -2494,7 +2629,11 @@ def catalog_from_disk(config: dict, dry_run: bool = False) -> int:
     youtube_thumbs = refresh_youtube_thumbs(entries, thumb_cache, fetch_youtube_thumb, datetime.now(),
                                             0 if dry_run else config.get('thumb_refresh_days') or 0,
                                             save=save_youtube_thumb)
-    if thumbs_read or youtube_thumbs['checked']:
+    thumb_ocr = make_thumb_ocr() if config.get('thumb_ocr') else None
+    if config.get('thumb_ocr') and not thumb_ocr:
+        logging.warning("thumb_ocr is on but rapidocr-onnxruntime is not installed: thumbnails are not read")
+    parts_read = add_thumb_parts(entries, thumb_cache, thumb_ocr)
+    if thumbs_read or youtube_thumbs['checked'] or parts_read:
         save_json(thumbs_path, thumb_cache)
     path = os.path.join(state_dir, 'catalog.json')
     save_json(path, entries)
@@ -2511,6 +2650,8 @@ def catalog_from_disk(config: dict, dry_run: bool = False) -> int:
           f".info.json {sources['info.json']}, filename only {sources['filename']}")
     print(f"   🖼️  Thumbnails: {sum(1 for e in entries if e.get('thumb_hash'))} hashed ({thumbs_read} read now), "
           f"{youtube_thumbs['checked']} checked on YouTube, {youtube_thumbs['saved']} new saved")
+    print(f"   🔢 Part numbers on thumbnails: {sum(1 for e in entries if e.get('thumb_part'))} "
+          f"({parts_read} images read now)")
     if youtube_thumbs['error']:
         logging.warning(f"YouTube thumbnail refresh stopped ({youtube_thumbs['error']}); retried on the next run")
     if not config.get('youtube_api_key'):
