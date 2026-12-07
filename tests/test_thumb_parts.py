@@ -213,3 +213,78 @@ def test_thumbnail_number_that_contradicts_the_title_is_a_misreading():
     by_id = members_by_id(mo.build_plan(catalog))
     assert by_id['TITLETITLE9']['code'] == 'S01E09' and 'thumb' not in by_id['TITLETITLE9']['part_source']
     assert 'thumb' in by_id['TITLETITLE8']['part_source']
+
+
+# --------------------------------------------------------------------------- #
+# The weekly refresh reads the thumbnail YouTube shows now
+# --------------------------------------------------------------------------- #
+
+def number_ocr(number):
+    """An OCR engine that sees one large number (ocr.number, None for no number) on every picture."""
+    def ocr(image):
+        ocr.calls += 1
+        return [(str(ocr.number), 0.99, image.size[1] // 4)] if ocr.number else []
+    ocr.number, ocr.calls = number, 0
+    return ocr
+
+
+def test_weekly_refresh_reads_the_part_on_the_current_youtube_thumbnail(tmp_path):
+    from datetime import timedelta
+    from tests.test_thumbs import NOW, FakeYouTube
+    video_file = tmp_path / 'Chan - Story [RENUMBERED1].mp4'
+    video_file.write_bytes(b'v')
+    thumbnail(tmp_path / 'Chan - Story [RENUMBERED1].jpg')
+    entries, cache = [{'ytid': 'RENUMBERED1', 'file': str(video_file)}], {}
+    mo.add_thumb_parts(entries, cache, number_ocr(23))               # the picture saved on download day
+    assert entries[0]['thumb_part'] == [23, 23]
+
+    youtube, ocr = FakeYouTube({'RENUMBERED1': 1}), number_ocr(24)   # the channel renumbered it since
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7, ocr=ocr)
+    assert 'RENUMBERED1:maxresdefault' in youtube.calls              # read in full size
+    mo.add_thumb_parts(entries, cache, None)
+    assert entries[0]['thumb_part'] == [24, 24]
+
+    # A week later the picture is the same: it is not read again
+    ocr.calls = 0
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=8), 7, ocr=ocr)
+    assert ocr.calls == 0
+    # Another week later the channel changed it again
+    youtube.pictures['RENUMBERED1'], ocr.number = 2, 25
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW + timedelta(days=16), 7, ocr=ocr)
+    mo.add_thumb_parts(entries, cache, None)
+    assert entries[0]['thumb_part'] == [25, 25]
+
+
+def test_youtube_thumbnail_without_a_number_leaves_the_local_reading(tmp_path):
+    from tests.test_thumbs import NOW, FakeYouTube
+    video_file = tmp_path / 'Chan - Story [NONUMBERYT1].mp4'
+    video_file.write_bytes(b'v')
+    thumbnail(tmp_path / 'Chan - Story [NONUMBERYT1].jpg')
+    entries, cache = [{'ytid': 'NONUMBERYT1', 'file': str(video_file)}], {}
+    mo.add_thumb_parts(entries, cache, number_ocr(7))
+    mo.refresh_youtube_thumbs(entries, cache, FakeYouTube({'NONUMBERYT1': 1}), NOW, 7, ocr=number_ocr(None))
+    mo.add_thumb_parts(entries, cache, None)
+    assert entries[0]['thumb_part'] == [7, 7]
+
+
+def test_thumbnails_never_read_on_youtube_are_read_at_the_next_run():
+    from datetime import timedelta
+    from tests.test_thumbs import NOW, FakeYouTube, entries_for
+    youtube = FakeYouTube({'NEVERREAD01': 1})
+    entries, cache = entries_for('NEVERREAD01', 'GONEGONEGO1'), {}
+    mo.refresh_youtube_thumbs(entries, cache, youtube, NOW, 7)                       # before the OCR existed
+    tomorrow, ocr = NOW + timedelta(days=1), number_ocr(4)
+    assert mo.refresh_youtube_thumbs(entries, cache, youtube, tomorrow, 7)['checked'] == 0
+    assert mo.refresh_youtube_thumbs(entries, cache, youtube, tomorrow, 7, ocr=ocr)['checked'] == 2
+    assert cache['NEVERREAD01']['youtube_part'] == [4, 4] and cache['GONEGONEGO1']['youtube_part'] is None
+    # Read once: the video deleted from YouTube is not asked for again every run
+    assert mo.refresh_youtube_thumbs(entries, cache, youtube, tomorrow + timedelta(days=1), 7, ocr=ocr)['checked'] == 0
+
+
+def test_refresh_saves_its_progress_while_reading():
+    from tests.test_thumbs import NOW, FakeYouTube, entries_for
+    ids = [f'PROGRESS{n:03d}' for n in range(5)]
+    saved = []
+    mo.refresh_youtube_thumbs(entries_for(*ids), {}, FakeYouTube({i: 1 for i in ids}), NOW, 7,
+                              ocr=number_ocr(3), checkpoint=lambda: saved.append(1), checkpoint_every=2)
+    assert len(saved) == 2

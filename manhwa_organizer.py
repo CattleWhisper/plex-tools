@@ -1356,7 +1356,9 @@ def thumbnail_images(video: str) -> List[str]:
 def add_thumb_parts(entries: List[dict], cache: Dict[str, dict], ocr) -> int:
     """
     Set 'thumb_part' ([start, end] or None) on each catalog entry: the part number drawn on its
-    thumbnails. Pictures of one video that show different numbers give None. cache (thumb_hashes.json,
+    thumbnails. The number on the picture YouTube shows now (youtube_part, read by
+    refresh_youtube_thumbs) comes first; otherwise the pictures on disk, which give None when they
+    show different numbers. cache (thumb_hashes.json,
     {ytid: {'parts': {image suffix: {size, mtime, part}}}}) spares reading unchanged images again; it
     is updated in place. Without ocr only the cached readings are used. Returns how many images were read.
     """
@@ -1381,7 +1383,9 @@ def add_thumb_parts(entries: List[dict], cache: Dict[str, dict], ocr) -> int:
                 parts.add(tuple(cached['part']))
         if current or known:
             cache.setdefault(entry['ytid'], {})['parts'] = current
-        entry['thumb_part'] = list(next(iter(parts))) if len(parts) == 1 else None
+        current_on_youtube = (cache.get(entry['ytid']) or {}).get('youtube_part')
+        entry['thumb_part'] = (list(current_on_youtube) if current_on_youtube
+                               else list(next(iter(parts))) if len(parts) == 1 else None)
     return read
 
 
@@ -1427,7 +1431,8 @@ def save_youtube_thumb(entry: dict, data: bytes, now: datetime) -> Optional[str]
 
 
 def refresh_youtube_thumbs(entries: List[dict], cache: Dict[str, dict], fetch, now: datetime,
-                           max_age_days: float, workers: int = YOUTUBE_THUMB_WORKERS, save=None) -> dict:
+                           max_age_days: float, workers: int = YOUTUBE_THUMB_WORKERS, save=None,
+                           ocr=None, checkpoint=None, checkpoint_every: int = 200) -> dict:
     """
     Channels replace the thumbnail of an old upload with the one of its re-upload, and the image on
     disk is the one from download day. Every max_age_days the current YouTube thumbnail of each
@@ -1435,15 +1440,35 @@ def refresh_youtube_thumbs(entries: List[dict], cache: Dict[str, dict], fetch, n
     to the video's history in cache (youtube_hashes, youtube_checked) and handed to
     save(entry, data, now). Earlier pictures stay in the history. Sets 'thumb_hashes_youtube' on
     every entry. The first network error ends the run; unchecked videos are tried again next time.
+
+    With ocr (see read_thumb_part) the part number drawn on the current picture is read too, in full
+    size, into youtube_part: channels renumber thumbnails after the download ("5" becomes "1-5"), so
+    the picture on disk goes out of date. A picture is read again only when its bytes changed
+    (youtube_digest), and a video never read is due at once. checkpoint() is called every
+    checkpoint_every readings so that a long first run is not lost if it is interrupted.
     """
+    import hashlib
     from concurrent.futures import ThreadPoolExecutor
     from io import BytesIO
     stats = {'checked': 0, 'saved': 0, 'error': None}
+    if ocr:
+        stats['read'] = 0
     by_id = {entry['ytid']: entry for entry in entries}
 
     def is_due(ytid: str) -> bool:
-        checked = (cache.get(ytid) or {}).get('youtube_checked')
-        return not checked or now - datetime.fromisoformat(checked) >= timedelta(days=max_age_days)
+        cached = cache.get(ytid) or {}
+        checked = cached.get('youtube_checked')
+        if not checked or now - datetime.fromisoformat(checked) >= timedelta(days=max_age_days):
+            return True
+        return bool(ocr) and 'youtube_part' not in cached
+
+    def read_part(ytid: str, data: bytes) -> Optional[List[int]]:
+        try:
+            data = fetch(ytid, 'maxresdefault') or data
+        except Exception as e:
+            logging.debug(f"No full-size thumbnail for {ytid}: {describe_api_error(e)}")
+        part = read_thumb_part(BytesIO(data), ocr)
+        return list(part) if part else None
 
     def check(ytid: str):
         if stats['error']:
@@ -1468,6 +1493,16 @@ def refresh_youtube_thumbs(entries: List[dict], cache: Dict[str, dict], fetch, n
                 history.append(value)
                 if save and save(by_id[ytid], data, now):
                     stats['saved'] += 1
+            if ocr:
+                digest = hashlib.sha1(data).hexdigest() if data else None
+                if 'youtube_part' not in cached or digest != cached.get('youtube_digest'):
+                    cached['youtube_part'] = read_part(ytid, data) if data else None
+                    cached['youtube_digest'] = digest
+                    stats['read'] += 1
+                    if stats['read'] % checkpoint_every == 0:
+                        logging.info(f"Read the part number on {stats['read']} of {len(due)} YouTube thumbnails")
+                        if checkpoint:
+                            checkpoint()
             cached['youtube_checked'] = now.isoformat()
             stats['checked'] += 1
 
@@ -2634,15 +2669,14 @@ def catalog_from_disk(config: dict, dry_run: bool = False) -> int:
     thumb_cache = load_json(thumbs_path, {})
     thumbs_read = add_thumb_hashes(entries, thumb_cache)
     # A dry run writes nothing next to the videos, so it only uses the thumbnails already known
+    thumb_ocr = make_thumb_ocr() if config.get('thumb_ocr') else None
+    if config.get('thumb_ocr') and not thumb_ocr:
+        logging.warning("thumb_ocr is on but rapidocr-onnxruntime is not installed: only thumbnails read before count")
     youtube_thumbs = refresh_youtube_thumbs(entries, thumb_cache, fetch_youtube_thumb, datetime.now(),
                                             0 if dry_run else config.get('thumb_refresh_days') or 0,
-                                            save=save_youtube_thumb)
-    parts_read = 0
-    if config.get('thumb_ocr'):
-        thumb_ocr = make_thumb_ocr()
-        if not thumb_ocr:
-            logging.warning("thumb_ocr is on but rapidocr-onnxruntime is not installed: only thumbnails read before count")
-        parts_read = add_thumb_parts(entries, thumb_cache, thumb_ocr)
+                                            save=save_youtube_thumb, ocr=thumb_ocr,
+                                            checkpoint=lambda: save_json(thumbs_path, thumb_cache))
+    parts_read = add_thumb_parts(entries, thumb_cache, thumb_ocr) if config.get('thumb_ocr') else 0
     if thumbs_read or youtube_thumbs['checked'] or parts_read:
         save_json(thumbs_path, thumb_cache)
     path = os.path.join(state_dir, 'catalog.json')
@@ -2661,7 +2695,7 @@ def catalog_from_disk(config: dict, dry_run: bool = False) -> int:
     print(f"   🖼️  Thumbnails: {sum(1 for e in entries if e.get('thumb_hash'))} hashed ({thumbs_read} read now), "
           f"{youtube_thumbs['checked']} checked on YouTube, {youtube_thumbs['saved']} new saved")
     print(f"   🔢 Part numbers on thumbnails: {sum(1 for e in entries if e.get('thumb_part'))} "
-          f"({parts_read} images read now)")
+          f"({parts_read} local images and {youtube_thumbs.get('read', 0)} YouTube thumbnails read now)")
     if youtube_thumbs['error']:
         logging.warning(f"YouTube thumbnail refresh stopped ({youtube_thumbs['error']}); retried on the next run")
     if not config.get('youtube_api_key'):
