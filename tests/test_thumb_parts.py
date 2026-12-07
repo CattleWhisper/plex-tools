@@ -136,8 +136,8 @@ def test_thumbnail_number_outranks_a_copied_description():
 def test_thumbnail_range_is_a_compilation():
     catalog = [
         numbered('RANGERANGE1', 'Iron Ball', 'This is part 1', '2026-01-01', [1, 3]),
-        numbered('RANGERANGE2', 'Iron Ball', 'Part 1 https://youtu.be/RANGERANGE1', '2026-01-08', 4),
-        numbered('RANGERANGE3', 'Iron Ball', 'Part 1 https://youtu.be/RANGERANGE1', '2026-01-15', 5),
+        numbered('RANGERANGE2', 'Iron Ball', '', '2026-01-08', 4),
+        numbered('RANGERANGE3', 'Iron Ball', '', '2026-01-15', 5),
     ]
     by_id = members_by_id(mo.build_plan(catalog))
     assert by_id['RANGERANGE1']['code'] == 'S01E01-E03'
@@ -172,3 +172,44 @@ def test_thumbnail_number_far_beyond_the_series_is_ignored():
     by_id = members_by_id(mo.build_plan(catalog))
     assert by_id['FARFARFAR04']['code'] == 'S01E04' and 'thumb' not in by_id['FARFARFAR04']['part_source']
     assert 'thumb' in by_id['FARFARFAR03']['part_source']
+
+
+def test_many_videos_citing_a_part_outvote_an_outdated_thumbnail():
+    # The picture saved on download day still says 3; the channel renumbered it and every later part cites it as 4
+    cites = 'Part 1 https://youtu.be/STALESTALE1\nPart 2 https://youtu.be/STALESTALE2\nPart 4 https://youtu.be/STALESTALE4'
+    catalog = [
+        numbered('STALESTALE1', 'Ant Queen', 'This is part 1', '2026-01-01', 1),
+        numbered('STALESTALE2', 'Ant Queen', 'Part 1 https://youtu.be/STALESTALE1', '2026-01-08', 2),
+        numbered('STALESTALE4', 'Ant Queen', 'Part 1 https://youtu.be/STALESTALE1', '2026-01-22', 3),
+        numbered('STALESTALE5', 'Ant Queen', cites, '2026-01-29', 5),
+        numbered('STALESTALE6', 'Ant Queen', cites, '2026-02-05', 6),
+        numbered('STALESTALE7', 'Ant Queen', cites, '2026-02-12', 7),
+    ]
+    by_id = members_by_id(mo.build_plan(catalog))
+    assert by_id['STALESTALE4']['code'] == 'S01E04'
+
+
+def test_thumbnail_showing_the_last_part_of_a_compilation_keeps_the_range():
+    # The picture says "6", the chapters of the video say parts 1 to 6: it is the compilation, not part 6 alone
+    chapters = '\n'.join(f'{n}:00:00 Part {n + 1}' for n in range(6))
+    catalog = [
+        numbered('LASTLAST001', 'Silver Queen', chapters, '2026-01-01', 6),
+        numbered('LASTLAST002', 'Silver Queen', 'Part 1-6 https://youtu.be/LASTLAST001', '2026-01-08', 7),
+        numbered('LASTLAST003', 'Silver Queen', 'Part 1-6 https://youtu.be/LASTLAST001', '2026-01-15', 8),
+    ]
+    by_id = members_by_id(mo.build_plan(catalog))
+    assert by_id['LASTLAST001']['code'] == 'S01E01-E06'
+    assert by_id['LASTLAST002']['code'] == 'S01E07'
+
+
+def test_thumbnail_number_that_contradicts_the_title_is_a_misreading():
+    # A stylized 9 reads as 6; the title of each video is written for it, unlike the description
+    catalog = [
+        numbered('TITLETITLE7', '(7) Dragon Slayer', '', '2026-01-01', 7),
+        numbered('TITLETITLE8', '(8) Dragon Slayer', '', '2026-01-08', 8),
+        numbered('TITLETITLE9', '(9) Dragon Slayer', '', '2026-01-15', 6),
+        numbered('TITLETITL10', '(10) Dragon Slayer', '', '2026-01-22', 10),
+    ]
+    by_id = members_by_id(mo.build_plan(catalog))
+    assert by_id['TITLETITLE9']['code'] == 'S01E09' and 'thumb' not in by_id['TITLETITLE9']['part_source']
+    assert 'thumb' in by_id['TITLETITLE8']['part_source']

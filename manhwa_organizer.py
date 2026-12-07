@@ -568,7 +568,7 @@ def infer_part_from_gap(ytid: str, info: ParsedDescription, videos: Optional[Dic
 
 
 # Description evidence outranks titles (titles vary and are sometimes wrong)
-WEIGHT_THUMB = 4    # the number drawn on the thumbnail settles the part: descriptions are copied between videos
+WEIGHT_THUMB = 4.5  # the number drawn on the thumbnail outranks what the video says of itself (self + gap = 4)
 WEIGHT_SELF = 3
 WEIGHT_CITED = 2
 WEIGHT_TITLE = 1.5
@@ -641,7 +641,7 @@ def decide_part(votes: List[Tuple[Part, float, str]], forced=None) -> PartDecisi
         best_single[part] = max(best_single[part], weight)
         sources[part].append(source)
 
-    ranked = sorted(totals, key=lambda p: ('thumb' not in sources[p], -totals[p], -best_single[p], p))
+    ranked = sorted(totals, key=lambda p: (-totals[p], -best_single[p], p))
     winner = ranked[0]
     strength = best_single[winner]
     # A title "... Recap 5" on a video cited as "Part 1-5" agrees with the range: not a conflict
@@ -847,7 +847,15 @@ def build_plan(catalog: List[dict], overrides: Optional[dict] = None,
                                   story_playlists(playlists, videos), likely_parts):
         component_votes = {ytid: votes.get(ytid, []) for ytid in component}
         for ytid, part in thumb_part_votes([videos[ytid] for ytid in component]).items():
-            component_votes[ytid] = component_votes[ytid] + [(part, WEIGHT_THUMB, 'thumb')]
+            others = component_votes[ytid]
+            # The title is written for each video: a thumbnail that contradicts it was misread (9 as 6)
+            if any(source == 'title' and not part[0] <= voted[1] <= part[1] for voted, _, source in others):
+                continue
+            # "6" on a video whose chapters or citations say parts 1-6: the last part of that compilation
+            ranges = {voted for voted, _, _ in others if voted[0] < voted[1] == part[1]}
+            if part[0] == part[1] and len(ranges) == 1:
+                part = next(iter(ranges))
+            component_votes[ytid] = others + [(part, WEIGHT_THUMB, 'thumb')]
         # "00:00 - Parte 1" chapters are often just sections of a standalone video; they only
         # count as a compilation range when other videos of the series carry real part numbers
         if not any(source != 'timestamps' for vs in component_votes.values() for _, _, source in vs):
@@ -2629,10 +2637,12 @@ def catalog_from_disk(config: dict, dry_run: bool = False) -> int:
     youtube_thumbs = refresh_youtube_thumbs(entries, thumb_cache, fetch_youtube_thumb, datetime.now(),
                                             0 if dry_run else config.get('thumb_refresh_days') or 0,
                                             save=save_youtube_thumb)
-    thumb_ocr = make_thumb_ocr() if config.get('thumb_ocr') else None
-    if config.get('thumb_ocr') and not thumb_ocr:
-        logging.warning("thumb_ocr is on but rapidocr-onnxruntime is not installed: thumbnails are not read")
-    parts_read = add_thumb_parts(entries, thumb_cache, thumb_ocr)
+    parts_read = 0
+    if config.get('thumb_ocr'):
+        thumb_ocr = make_thumb_ocr()
+        if not thumb_ocr:
+            logging.warning("thumb_ocr is on but rapidocr-onnxruntime is not installed: only thumbnails read before count")
+        parts_read = add_thumb_parts(entries, thumb_cache, thumb_ocr)
     if thumbs_read or youtube_thumbs['checked'] or parts_read:
         save_json(thumbs_path, thumb_cache)
     path = os.path.join(state_dir, 'catalog.json')
