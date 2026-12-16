@@ -88,6 +88,56 @@ def test_detached_video_is_left_out_of_its_playlist():
 
 
 # --------------------------------------------------------------------------- #
+# Playlist link in the description
+# --------------------------------------------------------------------------- #
+
+PLAYLIST_LINE = "playlist  https://www.youtube.com/playlist?list=PLvikings01&si=abc\n\nA farmer in the 9th century."
+VIKING = [video('VIKING00001', "Others Got Cheat Systems, I Got a Frozen Farm", PLAYLIST_LINE, '2026-09-03'),
+          video('VIKING00002', "(2) He Was REBORN as a POOR Viking", PLAYLIST_LINE, '2026-09-04'),
+          video('VIKING00003', "(3) A Modern Man Built His Own EMPIRE!", PLAYLIST_LINE, '2026-09-06'),
+          video('VIKING00004', "(4 END) NO SYSTEM, NO MAGIC! He Used His BRAIN", PLAYLIST_LINE, '2026-09-08')]
+
+
+def test_description_playlist_link_joins_parts_with_unrelated_titles():
+    plan = mo.build_plan(VIKING)
+    assert len(plan['series']) == 1
+    assert [m['code'] for m in plan['series'][0]['members']] == ['S01E01', 'S01E02', 'S01E03', 'S01E04']
+    assert plan['series'][0]['name'] == "Others Got Cheat Systems, I Got a Frozen Farm"
+
+
+def test_description_playlist_link_inside_a_watch_url_counts():
+    summary = "Watch in order: https://www.youtube.com/watch?v=VIKING00001&list=PLvikings01"
+    catalog = [video(v['ytid'], v['title'], summary, v['date']) for v in VIKING[:3]]
+    assert len(mo.build_plan(catalog)['series']) == 1
+
+
+def test_description_playlist_link_shared_by_unnumbered_videos_is_a_channel_list():
+    link = "All my recaps: https://www.youtube.com/playlist?list=PLeverything"
+    catalog = [video('COMPLETO001', "O Ultimo Herói Reencarnou Como Um Escravo (Completo)", link),
+               video('COMPLETO002', "Ele Reencarnou Por 3 BILHÕES De Anos e Se Tornou O Mais Forte", link),
+               video('COMPLETO003', "o GÊNIO do BOXE Foi Abandonado Mas Se Tornou o MAIOR CAMPEÃO", link)]
+    assert len(mo.build_plan(catalog)['series']) == 3
+
+
+def test_description_playlist_link_only_joins_videos_of_one_channel():
+    other = video('OTHERCHAN02', "(5) Something Else Entirely About Farming", PLAYLIST_LINE, channel='Other')
+    shows = shows_by_id(mo.build_plan(VIKING + [other]))
+    assert shows['VIKING00001'] == shows['VIKING00004'] != shows['OTHERCHAN02']
+
+
+def test_detached_video_is_left_out_of_its_description_playlist():
+    shows = shows_by_id(mo.build_plan(VIKING, {'detach': ['VIKING00003']}))
+    assert shows['VIKING00001'] == shows['VIKING00002'] != shows['VIKING00003']
+
+
+def test_description_playlist_link_on_too_many_videos_is_ignored():
+    link = "https://www.youtube.com/playlist?list=PLuploads"
+    catalog = [video(f"UPLOAD{n:05d}", f"({n}) Story number {n} with its own words {n * 7919}", link)
+               for n in range(1, mo.MAX_STORY_PLAYLIST_ITEMS + 2)]
+    assert len(mo.build_plan(catalog)['series']) == len(catalog)
+
+
+# --------------------------------------------------------------------------- #
 # Fetching and caching
 # --------------------------------------------------------------------------- #
 

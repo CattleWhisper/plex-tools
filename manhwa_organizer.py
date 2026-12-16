@@ -31,6 +31,8 @@ from dotenv import load_dotenv
 # --------------------------------------------------------------------------- #
 
 URL_RE = re.compile(r'https?://\S+')
+# Playlist a description points to: "playlist?list=PL..." or "watch?v=...&list=PL..."
+PLAYLIST_ID_RE = re.compile(r'youtu(?:\.be|be\.com)/\S*?[?&]list=([A-Za-z0-9_-]+)')
 YT_ID_RE = re.compile(
     r'(?:youtu\.be/|youtube\.com/(?:watch\?(?:\S*?&)?v=|shorts/|live/|embed/))([A-Za-z0-9_-]{11})'
 )
@@ -52,9 +54,10 @@ RECAP_SUFFIX_RE = re.compile(
     r'|\(\s*manhwa\s+recap\s*\)|\[\s*manhwa\s+recap\s*\])\s*$'
 )
 # Channel-specific part numbering at the start of titles:
-# "(13) Title", "[13] Title", "[1-17] Title", "(1-4) Title", "#1 Title", "#1+2 Title"
+# "(13) Title", "[13] Title", "[1-17] Title", "(1-4) Title", "#1 Title", "#1+2 Title";
+# the last part may say so inside the brackets: "(17 END) Title"
 TITLE_LEADING_PART_RE = re.compile(
-    r'^\s*(?:[\(\[]\s*(\d{1,4})(?:\s*[-~–—]\s*(\d{1,4}))?\s*[\)\]]'
+    r'^\s*(?:[\(\[]\s*(\d{1,4})(?:\s*[-~–—]\s*(\d{1,4}))?(?:\s+(?i:end|final|fim))?\s*[\)\]]'
     r'|#(\d{1,4})((?:\s*\+\s*\d{1,4})*)(?=\s))\s*'
 )
 # Whole story in one video; removed from names ("Final" is removed but not treated as a compilation)
@@ -190,6 +193,7 @@ class ParsedDescription:
     self_part: Optional[int] = None                               # "This is part N"
     timestamp_parts: Set[int] = field(default_factory=set)        # "0:00 - Part 1" chapters (compilation)
     chapter_times: Set[int] = field(default_factory=set)          # chapter start times in seconds
+    playlists: Set[str] = field(default_factory=set)              # YouTube playlist IDs linked anywhere
 
 
 def _to_part(match: re.Match) -> Optional[Part]:
@@ -209,6 +213,7 @@ def parse_part_label(text: str) -> Optional[Part]:
 def parse_description(summary: str) -> ParsedDescription:
     """Extract labelled links, navigation links and self-identification from a description."""
     parsed = ParsedDescription()
+    parsed.playlists.update(PLAYLIST_ID_RE.findall(summary or ''))
     for line in (summary or '').splitlines():
         if parsed.self_part is None:
             self_match = SELF_PART_RE.search(line)
@@ -475,6 +480,21 @@ def playlist_is_one_story(members: List[str], uf: UnionFind, videos: Dict[str, d
     return True
 
 
+def description_playlists(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription]) -> List[List[str]]:
+    """
+    Videos of one channel whose descriptions link the same YouTube playlist: channels put the story's
+    playlist at the top of each part. Needs no API, and is judged like a channel playlist (see
+    playlist_is_one_story); a link carried by more videos than a story has is the channel's "all uploads" list.
+    """
+    by_playlist: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+    for ytid, info in parsed.items():
+        if ytid in videos:
+            for playlist in info.playlists:
+                by_playlist[(videos[ytid].get('channel', ''), playlist)].append(ytid)
+    return [sorted(members) for _, members in sorted(by_playlist.items())
+            if 2 <= len(members) <= MAX_STORY_PLAYLIST_ITEMS]
+
+
 def group_videos(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
                  overrides: dict, extra_patterns: List[str],
                  pairs: Optional[List[SimilarPair]] = None,
@@ -515,7 +535,7 @@ def group_videos(videos: Dict[str, dict], parsed: Dict[str, ParsedDescription],
         if pair.same_story:
             uf.union(pair.a, pair.b)
 
-    for playlist in playlists or []:
+    for playlist in list(playlists or []) + description_playlists(videos, parsed):
         members = [ytid for ytid in playlist if ytid in videos and ytid not in detached]
         if playlist_is_one_story(members, uf, videos, parts or {}):
             for other in members[1:]:

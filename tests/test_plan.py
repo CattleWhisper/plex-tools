@@ -463,6 +463,10 @@ def test_duplicate_youtube_id_keeps_latest_added_file():
     ("Juba - Manhwa Recap - Ele Volta no Tempo - Manhwa Recap!", None, "Ele Volta no Tempo"),
     ("Juba - Manhwa Recap - (FULL) They MOCKED My Skill [ze6FP0fxiYM]", None, "They MOCKED My Skill"),
     ("Juba - Manhwa Recap - [11] Ele foi eliminado, #manhwarecap", (11, 11), "Ele foi eliminado"),
+    ("(17 END) NO SYSTEM, NO MAGIC! He Became a VIKING LEGEND!", (17, 17), "NO SYSTEM, NO MAGIC! He Became a VIKING LEGEND!"),
+    ("[9 Final] I Can See Every SCANDAL", (9, 9), "I Can See Every SCANDAL"),
+    ("(1-17 END) He Conquered the VIKING WORLD", (1, 17), "He Conquered the VIKING WORLD"),
+    ("(2 Wives) He Married Them Both", None, "(2 Wives) He Married Them Both"),
 ])
 def test_more_title_formats(title, part, cleaned):
     channel = "Juba - Manhwa Recap"
